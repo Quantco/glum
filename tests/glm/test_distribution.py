@@ -349,9 +349,15 @@ def test_poisson_deviance_dispersion_loglihood(weighted):
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 7.176404)
     np.testing.assert_approx_equal(ll, -7.390977)
 
+    # The R golden values above treat the counts as frequency weights. With
+    # precision weights (see #1050), the dispersion degrees of freedom are
+    # driven by the number of observations (here 4) instead of the sum of
+    # the weights, so the weighted dispersion differs from R's.
     # higher tolerance for the dispersion parameter because of numerical precision
     np.testing.assert_approx_equal(
-        family.dispersion(y, mu, sample_weight=wgts), 1.416679, significant=5
+        family.dispersion(y, mu, sample_weight=wgts),
+        1.8888889 if weighted else 1.416679,
+        significant=5,
     )
 
 
@@ -394,11 +400,15 @@ def test_gamma_deviance_dispersion_loglihood(weighted):
     )
 
     np.testing.assert_approx_equal(regressor.coef_[0], 0.8754687)
+    # See the note in test_poisson_deviance_dispersion_loglihood: with
+    # precision weights (see #1050) the dispersion and the log-likelihood
+    # based on it differ from R's frequency-weighted values.
     np.testing.assert_approx_equal(
-        family.dispersion(y, mu, sample_weight=wgts), 0.2256944
+        family.dispersion(y, mu, sample_weight=wgts),
+        0.3009259 if weighted else 0.2256944,
     )
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 1.012285)
-    np.testing.assert_approx_equal(ll, -7.057068)
+    np.testing.assert_approx_equal(ll, -7.135909 if weighted else -7.057068)
 
 
 @pytest.mark.parametrize("family", ["gaussian", "normal"])
@@ -441,9 +451,15 @@ def test_gaussian_deviance_dispersion_loglihood(family, weighted):
     )
 
     np.testing.assert_approx_equal(regressor.coef_[0], 0.2)
-    np.testing.assert_approx_equal(family.dispersion(y, mu, sample_weight=wgts), 1.7)
+    # See the note in test_poisson_deviance_dispersion_loglihood: with
+    # precision weights (see #1050) the dispersion and the log-likelihood
+    # based on it differ from R's frequency-weighted values.
+    np.testing.assert_approx_equal(
+        family.dispersion(y, mu, sample_weight=wgts),
+        2.2666667 if weighted else 1.7,
+    )
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 6.8)
-    np.testing.assert_approx_equal(ll, -7.863404)
+    np.testing.assert_approx_equal(ll, -7.921263 if weighted else -7.863404)
 
 
 @pytest.mark.parametrize("weighted", [False, True])
@@ -489,11 +505,16 @@ def test_tweedie_deviance_dispersion_loglihood(weighted):
 
     np.testing.assert_approx_equal(regressor.coef_[0], 0.1823216)
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 10.64769)
-    np.testing.assert_approx_equal(ll, -8.35485)
+    # See the note in test_poisson_deviance_dispersion_loglihood: with
+    # precision weights (see #1050) the dispersion and the log-likelihood
+    # based on it differ from R's frequency-weighted values.
+    np.testing.assert_approx_equal(ll, -8.403616 if weighted else -8.35485)
 
     # higher tolerance for the dispersion parameter because of numerical precision
     np.testing.assert_approx_equal(
-        family.dispersion(y, mu, sample_weight=wgts), 1.293318, significant=5
+        family.dispersion(y, mu, sample_weight=wgts),
+        1.7243118 if weighted else 1.293318,
+        significant=5,
     )
 
 
@@ -536,7 +557,12 @@ def test_binomial_deviance_dispersion_loglihood(weighted):
     )
 
     np.testing.assert_approx_equal(regressor.coef_[0], -0.4054651)
-    np.testing.assert_approx_equal(family.dispersion(y, mu, sample_weight=wgts), 1.25)
+    # See the note in test_poisson_deviance_dispersion_loglihood: with
+    # precision weights (see #1050) the dispersion degrees of freedom are
+    # driven by the number of observations, not the sum of the weights.
+    np.testing.assert_approx_equal(
+        family.dispersion(y, mu, sample_weight=wgts), 5.0 if weighted else 1.25
+    )
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 6.730117)
     np.testing.assert_approx_equal(ll, -3.365058)
 
@@ -608,8 +634,13 @@ def test_negative_binomial_deviance_dispersion_loglihood(weighted):
     )
 
     np.testing.assert_approx_equal(regressor.coef_[0], -0.9162907)
+    # See the note in test_poisson_deviance_dispersion_loglihood: with
+    # precision weights (see #1050) the dispersion degrees of freedom are
+    # driven by the number of observations, not the sum of the weights.
     np.testing.assert_approx_equal(
-        family.dispersion(y, mu, sample_weight=wgts), 0.53571, significant=5
+        family.dispersion(y, mu, sample_weight=wgts),
+        2.1428571 if weighted else 0.53571,
+        significant=5,
     )
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 2.830597)
     np.testing.assert_approx_equal(ll, -4.187887)

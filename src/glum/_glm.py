@@ -1148,7 +1148,11 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             Target values. Can be omitted if a covariance matrix has already
             been computed.
         sample_weight : array-like, shape (n_samples,), optional, default=None
-            Individual weights for each sample.
+            Individual precision weights for each sample: the variance of each
+            observation is assumed to be inversely proportional to its weight.
+            Degrees-of-freedom corrections use the number of observations
+            (rows with non-zero weight), not the sum of the weights. See the
+            Notes section of `covariance_matrix` for details.
         offset : array-like, optional, default=None
             Array with additive offsets.
         R : np.ndarray, optional, default=None
@@ -1410,7 +1414,11 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             Target values. Can be omitted if a covariance matrix has already
             been computed.
         sample_weight : array-like, shape (n_samples,), optional, default=None
-            Individual weights for each sample.
+            Individual precision weights for each sample: the variance of each
+            observation is assumed to be inversely proportional to its weight.
+            Degrees-of-freedom corrections use the number of observations
+            (rows with non-zero weight), not the sum of the weights. See the
+            Notes section of `covariance_matrix` for details.
         offset : array-like, optional, default=None
             Array with additive offsets.
         mu : array-like, optional, default=None
@@ -1489,7 +1497,11 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             Array with additive offsets.
 
         sample_weight : array-like, shape (n_samples,), optional, default=None
-            Individual weights for each sample.
+            Individual precision weights for each sample: the variance of each
+            observation is assumed to be inversely proportional to its weight.
+            Degrees-of-freedom corrections (dispersion estimate, finite-sample
+            covariance corrections) use the number of observations (rows with
+            non-zero weight), not the sum of the weights.
 
         dispersion : float, optional, default=None
             The dispersion parameter. Estimated if absent.
@@ -1544,14 +1556,17 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         (\\hat{\\theta})\\mathbf{G}^{T}(\\hat{\\theta})\\mathbf{G}(\\hat{\\theta})
         \\mathbf{H}^{−1}(\\hat{\\theta})$ where $\\mathbf{H}$ is the empirical
         Hessian and $\\mathbf{G}$ is the gradient. We apply a finite-sample
-        correction of $\\frac{N}{N-p}$.
+        correction of $\\frac{N}{N-p}$, where $N$ is the number of
+        observations (rows), not the sum of the `sample_weight` values, which
+        are precision weights: the variance of each observation is assumed to
+        be inversely proportional to its weight.
 
         The clustered covariance matrix uses a similar approach to the robust (HC-1)
         covariance matrix. However, instead of using $\\mathbf{G}^{T}(
         \\hat{\\theta}\\mathbf{G}(\\hat{\\theta})$ directly, we first sum over
         all the groups first. The finite-sample correction is affected as well,
         becoming $\\frac{M}{M-1}\\frac{N}{N-p}$ where $M$ is the number
-        of groups.
+        of groups and $N$ the number of observations.
 
         References
         ----------
@@ -1659,13 +1674,19 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             )
             offset = check_offset(offset, y.shape[0], X.dtype)
 
-        sum_weights = np.sum(sample_weight)  # type: ignore
+        # Precision weights: the degrees-of-freedom corrections use the
+        # number of observations, not the sum of the weights.
+        n_obs = (
+            y.shape[0] if sample_weight is None else np.count_nonzero(sample_weight)  # type: ignore
+        )
 
         mu = self.predict(X, offset=offset) if mu is None else np.asanyarray(mu)
 
         if dispersion is None:
-            # sample_weight here need to be non-normalized to count the number
-            # of observations.
+            # sample_weight here must be the original precision weights, not
+            # normalized: the dispersion estimate uses them to weight the
+            # Pearson residuals, while the degrees of freedom are derived
+            # from the number of observations.
             dispersion = self._family_instance.dispersion(
                 y,
                 mu,
@@ -1709,14 +1730,16 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                 n_groups = len(np.unique(clusters))
                 grouped_gradient = _group_sum(clusters, gradient)
                 inner_part = grouped_gradient.T @ grouped_gradient
+                # Precision weights: the degrees-of-freedom corrections use
+                # the number of observations, not the sum of the weights.
                 correction = (n_groups / (n_groups - 1)) * (
-                    (sum_weights - 1)
-                    / (sum_weights - self.n_features_in_ - int(self.fit_intercept))
+                    (n_obs - 1)
+                    / (n_obs - self.n_features_in_ - int(self.fit_intercept))
                 )
             else:
                 inner_part = gradient.sandwich(np.ones_like(y, dtype=X.dtype))
-                correction = sum_weights / (
-                    sum_weights - self.n_features_in_ - int(self.fit_intercept)
+                correction = n_obs / (
+                    n_obs - self.n_features_in_ - int(self.fit_intercept)
                 )
             vcov = linalg.solve(oim, linalg.solve(oim, safe_toarray(inner_part)).T)
             vcov *= correction
@@ -1731,9 +1754,6 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                 self.fit_intercept,
             )
             vcov = linalg.inv(safe_toarray(fisher))
-            vcov *= sum_weights / (
-                sum_weights - self.n_features_in_ - int(self.fit_intercept)
-            )
 
         if store_covariance_matrix:
             self.covariance_matrix_ = vcov

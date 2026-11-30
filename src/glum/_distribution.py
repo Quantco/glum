@@ -536,7 +536,10 @@ class ExponentialDispersionModel(metaclass=ABCMeta):
         if sample_weight is None:
             return numerator / (len(y) - ddof)
         else:
-            return numerator / (sample_weight.sum() - ddof)
+            # Precision weights: the degrees of freedom are driven by the
+            # number of observations, not by the sum of the weights.
+            n_obs = np.count_nonzero(sample_weight)
+            return numerator / (n_obs - ddof)
 
 
 class TweedieDistribution(ExponentialDispersionModel):
@@ -767,7 +770,9 @@ class TweedieDistribution(ExponentialDispersionModel):
                 return numexpr.evaluate(formula).sum() / (len(y) - ddof)
             else:
                 formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
+                return numexpr.evaluate(formula).sum() / (
+                    np.count_nonzero(sample_weight) - ddof
+                )
 
         return super().dispersion(
             y, mu, sample_weight=sample_weight, ddof=ddof, method=method
@@ -880,7 +885,9 @@ class NormalDistribution(ExponentialDispersionModel):
                 return numexpr.evaluate(formula).sum() / (len(y) - ddof)
             else:
                 formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
+                return numexpr.evaluate(formula).sum() / (
+                    np.count_nonzero(sample_weight) - ddof
+                )
 
         return super().dispersion(
             y, mu, sample_weight=sample_weight, ddof=ddof, method=method
@@ -993,7 +1000,9 @@ class PoissonDistribution(ExponentialDispersionModel):
                 return numexpr.evaluate(formula).sum() / (len(y) - ddof)
             else:
                 formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
+                return numexpr.evaluate(formula).sum() / (
+                    np.count_nonzero(sample_weight) - ddof
+                )
 
         return super().dispersion(
             y, mu, sample_weight=sample_weight, ddof=ddof, method=method
@@ -1106,7 +1115,9 @@ class GammaDistribution(ExponentialDispersionModel):
                 return numexpr.evaluate(formula).sum() / (len(y) - ddof)
             else:
                 formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
+                return numexpr.evaluate(formula).sum() / (
+                    np.count_nonzero(sample_weight) - ddof
+                )
 
         return super().dispersion(
             y, mu, sample_weight=sample_weight, ddof=ddof, method=method
@@ -1216,7 +1227,9 @@ class InverseGaussianDistribution(ExponentialDispersionModel):
                 return numexpr.evaluate(formula).sum() / (len(y) - ddof)
             else:
                 formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
+                return numexpr.evaluate(formula).sum() / (
+                    np.count_nonzero(sample_weight) - ddof
+                )
 
         return super().dispersion(
             y, mu, sample_weight=sample_weight, ddof=ddof, method=method
@@ -1339,7 +1352,9 @@ class BinomialDistribution(ExponentialDispersionModel):
                 return numexpr.evaluate(formula).sum() / (len(y) - ddof)
             else:
                 formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
+                return numexpr.evaluate(formula).sum() / (
+                    np.count_nonzero(sample_weight) - ddof
+                )
 
         return super().dispersion(
             y, mu, sample_weight=sample_weight, ddof=ddof, method=method
@@ -1489,7 +1504,9 @@ class NegativeBinomialDistribution(ExponentialDispersionModel):
                 return numexpr.evaluate(formula).sum() / (len(y) - ddof)
             else:
                 formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
+                return numexpr.evaluate(formula).sum() / (
+                    np.count_nonzero(sample_weight) - ddof
+                )
 
         return super().dispersion(
             y, mu, sample_weight=sample_weight, ddof=ddof, method=method

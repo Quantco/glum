@@ -1745,11 +1745,10 @@ def test_ols_std_errors(regression_data):
     mdl_sm = sm.OLS(endog=y, exog=sm.add_constant(X))
 
     # nonrobust
-    # Here, statsmodels does not do a degree of freedom adjustment,
-    # so we manually add it.
+    # The degrees-of-freedom correction now uses the number of observations
+    # (see #1050), which matches the OLS convention used by statsmodels.
     ourse = mdl.std_errors(X=X, y=y, robust=False)
-    corr = len(y) / (len(y) - X.shape[1] - 1)
-    smse = mdl_sm.fit(cov_type="nonrobust").bse * np.sqrt(corr)
+    smse = mdl_sm.fit(cov_type="nonrobust").bse
     np.testing.assert_allclose(ourse, smse, rtol=1e-8)
 
     # robust
@@ -1791,16 +1790,18 @@ def test_array_std_errors(regression_data, family, fit_intercept):
     else:
         mdl_sm = sm.GLM(endog=y, exog=X, family=sm_family)
 
-    # Here, statsmodels does not do a degree of freedom adjustment,
-    # so we manually add it for nonrobust and robust errors
+    # Here, statsmodels does not do a degree of freedom adjustment for
+    # the robust (HC1) errors, so we manually add it. The nonrobust
+    # errors now use the number of observations in the degrees of
+    # freedom (see #1050) and match statsmodels directly.
 
     # nonrobust
     ourse = mdl.std_errors(X=X, y=y, dispersion=dispersion, robust=False)
-    corr = len(y) / (len(y) - X.shape[1] - int(fit_intercept))
-    smse = mdl_sm.fit(cov_type="nonrobust").bse * np.sqrt(corr)
+    smse = mdl_sm.fit(cov_type="nonrobust").bse
     np.testing.assert_allclose(ourse, smse, rtol=1e-4)
 
     # robust
+    corr = len(y) / (len(y) - X.shape[1] - int(fit_intercept))
     ourse = mdl.std_errors(X=X, y=y, robust=True)
     smse = mdl_sm.fit(cov_type="HC1").bse * np.sqrt(corr)
     np.testing.assert_allclose(ourse, smse, rtol=1e-4)
@@ -1830,6 +1831,56 @@ def test_sparse_std_errors(regression_data):
     actual3 = mdl.std_errors(X=X, y=y, clusters=clu)
     expected3 = mdl.std_errors(X=X, y=y, clusters=clu)
     np.testing.assert_allclose(actual3, expected3)
+
+
+def test_precision_weight_std_errors():
+    # See #1050. `sample_weight` is documented as precision weights, so the
+    # degrees-of-freedom corrections in the covariance matrix must be driven
+    # by the number of observations, not the sum of the weights.
+    rng = np.random.default_rng(42)
+    n, k = 200, 2
+    X = rng.normal(size=(n, k))
+    beta = np.array([1.0, -0.5])
+    noise_scale = np.array([0.5, 2.0])  # heteroskedastic: weights informative
+    y = X @ beta + noise_scale[rng.integers(0, 2, n)] * rng.normal(size=n)
+
+    def fit(w):
+        mdl = GeneralizedLinearRegressor(family="normal", fit_intercept=True)
+        mdl.fit(X, y, sample_weight=w)
+        return (
+            mdl.coef_,
+            mdl.std_errors(X=X, y=y, sample_weight=w, robust=False),
+            mdl.std_errors(X=X, y=y, sample_weight=w, robust=True),
+            mdl.std_errors(X=X, y=y, sample_weight=w, clusters=rng_clu),
+        )
+
+    rng_clu = rng.integers(5, size=n)
+
+    # Rescaling all weights by a constant must not change the coefficients
+    # nor any of the three covariance types.
+    w = np.ones(n)
+    w[: n // 2] = 0.5
+    results = {s: fit(w * s) for s in [1.0, 0.05, 20.0]}
+    for i in range(3):
+        for res in results.values():
+            np.testing.assert_allclose(res[i], results[1.0][i], rtol=1e-8)
+
+    # Weighted normal GLM equals WLS with variance weights; statsmodels'
+    # nonrobust covariance uses n - k degrees of freedom as well.
+    w2 = rng.random(n) + 0.1
+    Xc = np.column_stack([np.ones(n), X])
+    sm_se = sm.WLS(y, Xc, weights=w2).fit().bse
+    mdl = GeneralizedLinearRegressor(family="normal", fit_intercept=True)
+    mdl.fit(X, y, sample_weight=w2)
+    np.testing.assert_allclose(
+        mdl.std_errors(X=X, y=y, sample_weight=w2, robust=False), sm_se, rtol=1e-8
+    )
+
+    # With precision weights, sum(w) < k no longer breaks the finite-sample
+    # corrections; the robust standard errors must remain finite.
+    tiny = np.full(n, 1.0 / n)  # sum = 1 < number of parameters
+    _, _, se_robust, _ = fit(tiny)
+    assert np.isfinite(se_robust).all()
 
 
 # TODO add intercepts for models with categorical variables when glum allows drop_first
@@ -1870,10 +1921,10 @@ def test_inputtype_std_errors(regression_data, categorical, split, fit_intercept
         mdl_sm = sm.OLS(endog=y, exog=X_sm)
 
     # nonrobust
-    # manually add dof adjustment in statsmodels
+    # The degrees-of-freedom correction now uses the number of observations
+    # (see #1050), which matches the OLS convention used by statsmodels.
     ourse = mdl.std_errors(X=X, y=y, robust=False)
-    corr = len(y) / (len(y) - X_sm.shape[1] - fit_intercept)
-    smse = mdl_sm.fit(cov_type="nonrobust").bse * np.sqrt(corr)
+    smse = mdl_sm.fit(cov_type="nonrobust").bse
     np.testing.assert_allclose(ourse, smse, rtol=1e-8)
 
     # robust
@@ -1970,7 +2021,9 @@ def test_wald_test_matrix(regression_data, family, fit_intercept, R, r):
         mdl_sm = sm.GLM(endog=y, exog=X, family=sm_family)
 
     # Here, statsmodels does not do a degree of freedom adjustment,
-    # so we manually add it for nonrobust and robust errors
+    # so we manually add it for robust errors. The nonrobust errors now
+    # use the number of observations in the degrees of freedom
+    # (see #1050) and match statsmodels directly.
     corr = len(y) / (len(y) - X.shape[1] - int(fit_intercept))
 
     # nonrobust
@@ -1979,9 +2032,7 @@ def test_wald_test_matrix(regression_data, family, fit_intercept, R, r):
         R, r, X=X, y=y, dispersion=dispersion, robust=False
     )
     fit_sm = mdl_sm.fit(cov_type="nonrobust")
-    sm_results = fit_sm.wald_test(
-        (R, r), cov_p=fit_sm.cov_params() * corr, scalar=False
-    )
+    sm_results = fit_sm.wald_test((R, r), cov_p=fit_sm.cov_params(), scalar=False)
 
     np.testing.assert_allclose(
         our_results.test_statistic, sm_results.statistic[0], rtol=1e-3
