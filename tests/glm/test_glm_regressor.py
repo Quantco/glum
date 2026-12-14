@@ -2448,6 +2448,26 @@ def test_information_criteria(regression_data):
     )
 
 
+def test_information_criteria_not_stale(regression_data):
+    X, y = regression_data
+    rng = np.random.default_rng(0)
+    sample_weight = rng.uniform(0.5, 2, len(y))
+    regressor = GeneralizedLinearRegressor(family="gaussian", alpha=0).fit(X, y)
+    aic_unweighted = regressor.aic(X, y)
+
+    # Different weights give a different likelihood.
+    expected = 2 * (X.shape[1] + 1) - 2 * regressor.family_instance.log_likelihood(
+        y, regressor.predict(X), sample_weight=sample_weight
+    )
+    np.testing.assert_allclose(regressor.aic(X, y, sample_weight), expected)
+
+    # Refitting on other features gives a different model.
+    regressor.fit(X[:, :2], y)
+    refit = GeneralizedLinearRegressor(family="gaussian", alpha=0).fit(X[:, :2], y)
+    np.testing.assert_allclose(regressor.aic(X[:, :2], y), refit.aic(X[:, :2], y))
+    assert regressor.aic(X[:, :2], y) != aic_unweighted
+
+
 @pytest.mark.filterwarnings("ignore: There is no")
 def test_information_criteria_raises_correct_warnings_and_errors(regression_data):
     X, y = regression_data
