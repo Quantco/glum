@@ -3001,10 +3001,10 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         y: VectorLike,
         sample_weight: Optional[ArrayLike] = None,
         context: Optional[Mapping[str, Any]] = None,
-    ):
+    ) -> dict[str, Optional[float]]:
         """
-        Computes and stores the model's degrees of freedom, the 'aic', 'aicc'
-        and 'bic' information criteria.
+        Computes the model's degrees of freedom, the 'aic', 'aicc' and 'bic'
+        information criteria.
 
         The model's degrees of freedom are used to calculate the effective
         number of parameters. This uses the claim by [2] and [3] that, for
@@ -3050,9 +3050,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         else:
             aicc = None
 
-        self._info_criteria = {"aic": aic, "aicc": aicc, "bic": bic}
-
-        return True
+        return {"aic": aic, "aicc": aicc, "bic": bic}
 
     def aic(
         self,
@@ -3186,8 +3184,11 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
 
         context_: Optional[Mapping[str, Any]] = capture_context(context)
 
-        if not hasattr(self, "_info_criteria"):
-            self._compute_information_criteria(X, y, sample_weight, context=context_)
+        # Not cached: the criteria depend on the data and weights passed here,
+        # and a cache would go stale when the model is refit.
+        info_criteria = self._compute_information_criteria(
+            X, y, sample_weight, context=context_
+        )
 
         if (
             self.alpha is None or (self.alpha is not None and self.alpha > 0)
@@ -3198,7 +3199,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
                 + "might not be well defined in these cases."
             )
 
-        return self._info_criteria[crit]
+        return info_criteria[crit]
 
 
 def get_family(
