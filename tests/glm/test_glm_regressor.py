@@ -886,17 +886,22 @@ def test_binomial_enet(alpha):
     )
     # `penalty` is deprecated in scikit-learn 1.8 and removed in 1.10. From 1.8 on,
     # 0 < l1_ratio < 1 already means elastic net.
-    penalty_kwargs = (
-        {} if Version(skl.__version__).release >= (1, 8) else {"penalty": "elasticnet"}
+    skl_version = Version(skl.__version__).release
+    penalty_kwargs = {} if skl_version >= (1, 8) else {"penalty": "elasticnet"}
+    # `C` is deprecated in scikit-learn 1.10 in favor of `alpha = 1 / C`.
+    strength_kwargs = (
+        {"alpha": n_samples * alpha}
+        if skl_version >= (1, 10)
+        else {"C": 1.0 / (n_samples * alpha)}
     )
     log = skl.linear_model.LogisticRegression(
         **penalty_kwargs,
+        **strength_kwargs,
         random_state=rng,
         fit_intercept=False,
         tol=1e-7,
         max_iter=1000,
         l1_ratio=l1_ratio,
-        C=1.0 / (n_samples * alpha),
         solver="saga",
     )
     log.fit(X, y)
