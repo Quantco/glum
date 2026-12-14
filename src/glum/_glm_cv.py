@@ -529,6 +529,7 @@ class GeneralizedLinearRegressorCV(GeneralizedLinearRegressorBase):
         store_covariance_matrix: bool = False,
         clusters: Optional[np.ndarray] = None,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight: Optional[ArrayLike] = None,
     ):
         r"""
         Choose the best model along a 'regularization path' by cross-validation.
@@ -550,13 +551,16 @@ class GeneralizedLinearRegressorCV(GeneralizedLinearRegressorBase):
             Target values.
 
         sample_weight : array-like, shape (n_samples,), optional (default=None)
-            Individual weights w_i for each sample. Note that, for an
+            Precision weights w_i for each sample, i.e., weights or exposure to
+            which the variance is inversely proportional. Note that, for an
             Exponential Dispersion Model (EDM), one has
             $\mathrm{var}(y_i) = \phi \times v(mu) / w_i$. If
             $y_i \sim EDM(\mu, \phi / w_i)$, then
             $\sum w_i y_i / \sum w_i \sim EDM(\mu, \phi / \sum w_i)$,
             i.e. the mean of $y$ is a weighted average with weights equal
-            to `sample_weight`.
+            to `sample_weight`. Each row counts as one observation, whatever
+            its weight. Use `freq_weight` if a row stands for several
+            observations.
 
         offset: array-like, shape (n_samples,), optional (default=None)
             Added to linear predictor. An offset of 3 will increase expected
@@ -579,6 +583,13 @@ class GeneralizedLinearRegressorCV(GeneralizedLinearRegressorBase):
             no context is added. Set `context=0` to make the calling scope
             available.
 
+        freq_weight : array-like, shape (n_samples,), optional (default=None)
+            Frequency weights f_i for each sample, i.e., the number of times each
+            row is observed. The objective uses the product of `freq_weight` and
+            `sample_weight`; standard errors treat row i as f_i observations.
+            Note that cross-validation splits rows, not observations: all copies
+            of a row end up in the same fold.
+
         """
         self._validate_hyperparameters()
         self._align_info_logs_emitted: set[str] = set()
@@ -591,11 +602,14 @@ class GeneralizedLinearRegressorCV(GeneralizedLinearRegressorBase):
             weights_sum,
             P1,
             P2,
+            var_weight,
+            freq_weight,
         ) = self._set_up_and_check_fit_args(
             X,
             y,
             sample_weight,
             offset,
+            freq_weight=freq_weight,
             force_all_finite=self.force_all_finite,
             context=capture_context(context),
         )
@@ -929,7 +943,8 @@ class GeneralizedLinearRegressorCV(GeneralizedLinearRegressorBase):
                 X=X.unstandardize(),
                 y=y,
                 offset=offset,
-                sample_weight=sample_weight * weights_sum,
+                sample_weight=var_weight,
+                freq_weight=freq_weight,
                 robust=self.robust,
                 clusters=clusters,
                 expected_information=self.expected_information,
