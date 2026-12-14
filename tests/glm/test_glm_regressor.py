@@ -2072,6 +2072,15 @@ def test_wald_test_matrix_public(regression_data, R, r):
     assert mdl._wald_test_matrix(R, r) == mdl.wald_test(R=R, r=r)
 
 
+def test_wald_test_matrix_without_r(regression_data):
+    X, y = regression_data
+    mdl = GeneralizedLinearRegressor(family="gaussian").fit(
+        X=X, y=y, store_covariance_matrix=True
+    )
+    R = np.array([[0] * 10 + [1], [0] * 9 + [1, -1]])
+    assert mdl.wald_test(R=R) == mdl.wald_test(R=R, r=np.zeros(2))
+
+
 @pytest.mark.parametrize(
     "R, r",
     [
