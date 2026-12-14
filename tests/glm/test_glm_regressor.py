@@ -1814,6 +1814,23 @@ def test_array_std_errors(regression_data, family, fit_intercept):
     np.testing.assert_allclose(ourse, smse, rtol=1e-4)
 
 
+@pytest.mark.parametrize("robust", [True, False])
+def test_std_errors_zero_weight_no_warning(regression_data, robust):
+    X, y = regression_data
+    sample_weight = np.ones(len(y))
+    sample_weight[:5] = 0
+    mdl = GeneralizedLinearRegressor(family="normal").fit(
+        X, y, sample_weight=sample_weight
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        actual = mdl.std_errors(X, y, sample_weight=sample_weight, robust=robust)
+    np.testing.assert_allclose(
+        actual,
+        mdl.std_errors(X[5:], y[5:], sample_weight=sample_weight[5:], robust=robust),
+    )
+
+
 def test_sparse_std_errors(regression_data):
     X, y = regression_data
     sp_X = sparse.csc_matrix(X)
