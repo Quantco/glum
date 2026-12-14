@@ -1518,9 +1518,8 @@ def get_one_over_variance(
         if np.any(np.abs(eta) > max_float_for_exp):
             eta = np.clip(eta, -max_float_for_exp, max_float_for_exp)  # type: ignore
         return sample_weight * (np.exp(eta) + 2 + np.exp(-eta)) / dispersion
-    return 1.0 / distribution.variance(
-        mu, dispersion=dispersion, sample_weight=sample_weight
-    )
+    # Equal to 1 / variance, but well defined for rows with a zero weight.
+    return sample_weight / (distribution.unit_variance(mu) * dispersion)
 
 
 def _as_float_arrays(*args):
