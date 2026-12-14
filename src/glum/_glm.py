@@ -1706,8 +1706,12 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                 self.fit_intercept,
             )
             if clusters is not None:
-                n_groups = len(np.unique(clusters))
-                grouped_gradient = _group_sum(clusters, gradient)
+                # _group_sum needs integer codes 0, ..., n_groups - 1.
+                labels, cluster_codes = np.unique(
+                    np.asarray(clusters), return_inverse=True
+                )
+                n_groups = len(labels)
+                grouped_gradient = _group_sum(cluster_codes.ravel(), gradient)
                 inner_part = grouped_gradient.T @ grouped_gradient
                 correction = (n_groups / (n_groups - 1)) * (
                     (sum_weights - 1)
