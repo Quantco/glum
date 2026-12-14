@@ -772,7 +772,9 @@ class TweedieDistribution(ExponentialDispersionModel):
         )
 
         if (p != 1) and (dispersion is None):
-            dispersion = self.dispersion(y, mu, sample_weight, freq_weight=freq_weight)
+            dispersion = self.dispersion(
+                y, mu, sample_weight, **_freq_weight_kwargs(freq_weight)
+            )
 
         var_weight = np.ones_like(y) if sample_weight is None else sample_weight
         freq_weight = np.ones_like(y) if freq_weight is None else freq_weight
@@ -1342,6 +1344,9 @@ class BinomialDistribution(ExponentialDispersionModel):
         freq_weight : array-like, shape (n_samples,), optional (default=1)
             Frequency weights, i.e., the number of times each row is observed.
         """
+        y, mu, sample_weight, freq_weight = _as_float_arrays(
+            y, mu, sample_weight, freq_weight
+        )
         weights = _combine_weights(sample_weight, freq_weight)
         ll = special.xlogy(y, mu) + special.xlogy(1 - y, 1 - mu)
         return np.sum(ll) if weights is None else np.dot(ll, weights)
@@ -1542,6 +1547,16 @@ def _combine_weights(sample_weight, freq_weight):
     return sample_weight * freq_weight
 
 
+def _freq_weight_kwargs(freq_weight) -> dict:
+    """Pass `freq_weight` on only if given.
+
+    Custom families written before frequency weights existed may override
+    `dispersion` or `log_likelihood` without a `freq_weight` argument. They keep
+    working as long as no frequency weights are used.
+    """
+    return {} if freq_weight is None else {"freq_weight": freq_weight}
+
+
 def _effective_nobs(n_rows: int, sample_weight=None, freq_weight=None) -> float:
     r"""Compute the number of observations.
 
@@ -1569,7 +1584,9 @@ def _dispersion_family_log_likelihood(
     )
 
     if dispersion is None:
-        dispersion = family.dispersion(y, mu, sample_weight, freq_weight=freq_weight)
+        dispersion = family.dispersion(
+            y, mu, sample_weight, **_freq_weight_kwargs(freq_weight)
+        )
 
     var_weight = np.ones_like(y) if sample_weight is None else sample_weight
     freq_weight = np.ones_like(y) if freq_weight is None else freq_weight

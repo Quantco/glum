@@ -30,6 +30,7 @@ from ._distribution import (
     TweedieDistribution,
     _combine_weights,
     _effective_nobs,
+    _freq_weight_kwargs,
     guess_intercept,
 )
 from ._formula import (
@@ -1731,9 +1732,9 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                 y,
                 mu,
                 sample_weight=sample_weight,
-                freq_weight=freq_weight,
                 ddof=n_params,
                 method="pearson",
+                **_freq_weight_kwargs(freq_weight),
             )
 
         if (
@@ -3193,7 +3194,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
 
         mu = self.predict(X, context=context)
         ll = self.family_instance.log_likelihood(
-            y, mu, sample_weight=sample_weight, freq_weight=freq_weight
+            y, mu, sample_weight=sample_weight, **_freq_weight_kwargs(freq_weight)
         )
 
         aic = -2 * ll + 2 * k_params

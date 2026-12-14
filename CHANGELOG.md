@@ -17,6 +17,7 @@ https://semver.org/spec/v2.0.0.html. The most important bits are:
     - The robust and clustered covariance matrices use $n$ instead of $\sum_i w_i$ in their finite-sample corrections.
     - The `log_likelihood` methods of the normal, gamma, inverse Gaussian and Tweedie distributions evaluate observation $i$ under the dispersion $\phi / w_i$, instead of multiplying its log likelihood by $w_i$. This changes `aic`, `aicc` and `bic` of weighted models. The `bic` and `aicc` also use $n$ instead of the number of rows. For the Poisson, binomial and negative binomial distributions, whose dispersion is fixed, the weights still multiply the log likelihood.
 - The non-robust covariance matrix no longer applies the finite-sample correction $N / (N - k)$ on top of the dispersion estimate, which already divides by $N - k$. Non-robust standard errors therefore shrink by a factor of $\sqrt{(N - k) / N}$, also for unweighted models, and now match R's `summary.glm` and statsmodels.
+- `covariance_matrix` (and the methods based on it) now raises a `ValueError` if the number of observations does not exceed the number of parameters and the dispersion must be estimated or a robust or clustered covariance matrix is requested, instead of returning `NaN` or negative variances. Clustered standard errors also raise a `ValueError` if fewer than two clusters contain observations, instead of dividing by zero.
 
 **New feature:**
 

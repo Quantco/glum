@@ -17,6 +17,7 @@ import statsmodels.api as sm
 
 from glum import GeneralizedLinearRegressor, GeneralizedLinearRegressorCV
 from glum._distribution import (
+    BinomialDistribution,
     GammaDistribution,
     InverseGaussianDistribution,
     NormalDistribution,
@@ -117,15 +118,14 @@ def test_freq_weight_equals_row_expansion(family, with_sample_weight):
         )
         np.testing.assert_allclose(cov_weighted, cov_expanded, rtol=1e-8)
 
-    if family in ("poisson", "normal", "binomial", "gamma", "negative.binomial"):
-        for crit in ["aic", "aicc", "bic"]:
-            # Information criteria require the training data, so compare the
-            # weighted model against the expanded model evaluated on its own data.
-            np.testing.assert_allclose(
-                getattr(weighted, crit)(X, y, sw, freq_weight=freq),
-                getattr(expanded, crit)(X_exp, y_exp, sw_exp),
-                rtol=1e-6,
-            )
+    for crit in ["aic", "aicc", "bic"]:
+        # Information criteria require the training data, so compare the
+        # weighted model against the expanded model evaluated on its own data.
+        np.testing.assert_allclose(
+            getattr(weighted, crit)(X, y, sw, freq_weight=freq),
+            getattr(expanded, crit)(X_exp, y_exp, sw_exp),
+            rtol=1e-6,
+        )
 
     np.testing.assert_allclose(
         weighted.score(X, y, sw, freq_weight=freq),
@@ -152,7 +152,9 @@ def test_inference_invariant_to_scale_of_sample_weight(family):
         # For families with a fixed dispersion, the precision weights are part
         # of the model (var(y_i) = v(mu_i) / w_i), so the likelihood is not
         # invariant to their scale. Where the dispersion is estimated, it is.
-        if family in ("normal", "gamma"):
+        if family in ("normal", "gamma", "inverse.gaussian") or isinstance(
+            family, TweedieDistribution
+        ):
             out.append(np.array([model.aic(X, y, sw_scaled)]))
             out.append(np.array([model.bic(X, y, sw_scaled)]))
         results.append(out)
@@ -482,4 +484,37 @@ def test_clusters_need_not_be_codes():
     np.testing.assert_allclose(
         model.covariance_matrix(X, y, clusters=labels),
         model.covariance_matrix(X, y, clusters=codes),
+    )
+
+
+def test_custom_family_without_freq_weight_argument():
+    """Families overriding the pre-freq_weight signatures keep working."""
+
+    class LegacyNormal(NormalDistribution):
+        def dispersion(self, y, mu, sample_weight=None, ddof=1, method="pearson"):
+            return super().dispersion(y, mu, sample_weight, ddof, method)
+
+        def log_likelihood(self, y, mu, sample_weight=None, dispersion=None):
+            return super().log_likelihood(y, mu, sample_weight, dispersion)
+
+    X, y, rng = _make_data("normal")
+    sw = rng.uniform(0.5, 1.5, len(y))
+    legacy = _fit(LegacyNormal(), X, y, sample_weight=sw)
+    reference = _fit("normal", X, y, sample_weight=sw)
+
+    np.testing.assert_allclose(
+        legacy.std_errors(X, y, sample_weight=sw, robust=False),
+        reference.std_errors(X, y, sample_weight=sw, robust=False),
+    )
+    np.testing.assert_allclose(legacy.aic(X, y, sw), reference.aic(X, y, sw))
+
+
+def test_binomial_log_likelihood_accepts_lists():
+    y, mu, w, f = [0.0, 1.0, 1.0], [0.2, 0.6, 0.9], [1.0, 2.0, 0.5], [1.0, 1.0, 3.0]
+    expected = sum(
+        fi * wi * (yi * np.log(mi) + (1 - yi) * np.log(1 - mi))
+        for yi, mi, wi, fi in zip(y, mu, w, f)
+    )
+    np.testing.assert_allclose(
+        BinomialDistribution().log_likelihood(y, mu, w, freq_weight=f), expected
     )
