@@ -1831,6 +1831,24 @@ def test_std_errors_zero_weight_no_warning(regression_data, robust):
     )
 
 
+@pytest.mark.parametrize(
+    "to_labels",
+    [
+        pytest.param(lambda codes: codes + 10, id="offset"),
+        pytest.param(lambda codes: codes * 3, id="gaps"),
+        pytest.param(lambda codes: np.array(list("abcde"))[codes], id="strings"),
+    ],
+)
+def test_clustered_std_errors_any_labels(regression_data, to_labels):
+    X, y = regression_data
+    codes = np.random.default_rng(42).integers(5, size=len(y))
+    mdl = GeneralizedLinearRegressor(family="normal").fit(X, y)
+    np.testing.assert_allclose(
+        mdl.std_errors(X, y, clusters=to_labels(codes)),
+        mdl.std_errors(X, y, clusters=codes),
+    )
+
+
 def test_sparse_std_errors(regression_data):
     X, y = regression_data
     sp_X = sparse.csc_matrix(X)
