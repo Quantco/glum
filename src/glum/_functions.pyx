@@ -62,23 +62,31 @@ def normal_identity_rowwise_gradient_hessian(
         hessian_rows_out[i] = weights[i]
 
 
+# NOTE: The log-likelihood functions of the families with a dispersion parameter
+# take two sets of weights. Observation i is treated as freq_weights[i] identical
+# draws from a distribution with dispersion `dispersion / var_weights[i]`. Rows with
+# a zero weight carry no information and are skipped.
 def normal_log_likelihood(
     const_floating1d y,
-    const_floating1d weights,
+    const_floating1d freq_weights,
+    const_floating1d var_weights,
     const_floating1d mu,
     floating dispersion,
 ):
     cdef int i  # loop counter
+    cdef floating phi  # helper
 
     cdef int n = y.shape[0]  # loop length
     cdef floating ll = 0.0  # output
-    cdef floating sum_weights = 0.0  # helper
 
     for i in prange(n, nogil=True):
-        ll -= weights[i] * (y[i] - mu[i]) ** 2
-        sum_weights -= weights[i]
+        if freq_weights[i] > 0 and var_weights[i] > 0:
+            phi = dispersion / var_weights[i]
+            ll += freq_weights[i] * (
+                -((y[i] - mu[i]) ** 2) / (2 * phi) - log(2 * M_PI * phi) / 2
+            )
 
-    return ll / (2 * dispersion) + sum_weights * log(2 * M_PI * dispersion) / 2
+    return ll
 
 def normal_deviance(
     const_floating1d y,
@@ -200,26 +208,29 @@ def gamma_log_rowwise_gradient_hessian(
 
 def gamma_log_likelihood(
     const_floating1d y,
-    const_floating1d weights,
+    const_floating1d freq_weights,
+    const_floating1d var_weights,
     const_floating1d mu,
     floating dispersion,
 ):
     cdef int i  # loop counter
-    cdef floating ln_y  # helper
-
-    cdef floating inv_dispersion = 1 / dispersion
-    cdef floating normalization = log(dispersion) * inv_dispersion + lgamma(inv_dispersion)
+    cdef floating ln_y, inv_phi  # helpers
 
     cdef int n = y.shape[0]  # loop length
     cdef floating ll = 0.0  # output
-    cdef floating sum_weights = 0.0  # helper
 
     for i in prange(n, nogil=True):
-        ln_y = log(y[i])
-        ll += weights[i] * (inv_dispersion * (ln_y - log(mu[i]) - y[i] / mu[i]) - ln_y)
-        sum_weights += weights[i]
+        if freq_weights[i] > 0 and var_weights[i] > 0:
+            ln_y = log(y[i])
+            inv_phi = var_weights[i] / dispersion
+            ll += freq_weights[i] * (
+                inv_phi * (ln_y - log(mu[i]) - y[i] / mu[i])
+                - ln_y
+                + inv_phi * log(inv_phi)
+                - lgamma(inv_phi)
+            )
 
-    return ll - normalization * sum_weights
+    return ll
 
 def gamma_deviance(
     const_floating1d y,
@@ -287,27 +298,26 @@ def inv_gaussian_log_rowwise_gradient_hessian(
 
 def inv_gaussian_log_likelihood(
     const_floating1d y,
-    const_floating1d weights,
+    const_floating1d freq_weights,
+    const_floating1d var_weights,
     const_floating1d mu,
     floating dispersion,
 ):
     cdef int i  # loop counter
-
-    cdef floating scale = 1 / (2 * dispersion)
-    cdef floating sq_err  # helper
+    cdef floating scale, sq_err  # helpers
 
     cdef int n = y.shape[0]  # loop length
-    cdef floating sum_weights = 0.0  # helper
     cdef floating ll = 0.0  # output
 
     for i in prange(n, nogil=True):
+        if freq_weights[i] > 0 and var_weights[i] > 0:
+            scale = var_weights[i] / (2 * dispersion)
+            sq_err = (y[i] / mu[i] - 1) ** 2
+            ll += freq_weights[i] * (
+                log(scale / M_PI) / 2 - scale * sq_err / y[i] - log(y[i]) * 3 / 2
+            )
 
-        sq_err = (y[i] / mu[i] - 1) ** 2
-
-        ll -= weights[i] * (scale * sq_err / y[i] + log(y[i]) * 3 / 2)
-        sum_weights += weights[i]
-
-    return ll + sum_weights * log(scale / M_PI) / 2
+    return ll
 
 def inv_gaussian_deviance(
     const_floating1d y,
@@ -392,7 +402,8 @@ def tweedie_deviance(
 
 def tweedie_log_likelihood(
     const_floating1d y,
-    const_floating1d weights,
+    const_floating1d freq_weights,
+    const_floating1d var_weights,
     const_floating1d mu,
     floating p,
     floating dispersion,
@@ -403,7 +414,10 @@ def tweedie_log_likelihood(
     cdef floating ll = 0.0  # output
 
     for i in prange(n, nogil=True):
-        ll += weights[i] * _tweedie_unit_loglikelihood(y[i], mu[i], p, dispersion)
+        if freq_weights[i] > 0 and var_weights[i] > 0:
+            ll += freq_weights[i] * _tweedie_unit_loglikelihood(
+                y[i], mu[i], p, dispersion / var_weights[i]
+            )
 
     return ll
 

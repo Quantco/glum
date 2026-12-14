@@ -500,8 +500,26 @@ class ExponentialDispersionModel(metaclass=ABCMeta):
         else:
             return XW
 
-    def dispersion(self, y, mu, sample_weight=None, ddof=1, method="pearson") -> float:
+    def dispersion(
+        self,
+        y,
+        mu,
+        sample_weight=None,
+        ddof=1,
+        method="pearson",
+        *,
+        freq_weight=None,
+    ) -> float:
         r"""Estimate the dispersion parameter $\phi$.
+
+        The estimate is
+        $\hat{\phi} = \sum_i f_i w_i r_i^2 / (n - \mathrm{ddof})$, where
+        $r_i$ is the Pearson residual (or the square root of the unit deviance)
+        and $n = \sum_{i: w_i > 0} f_i$ is the number of observations.
+        Observations with a zero weight carry no information and do not count.
+        Rescaling the precision weights $w$ by a constant changes the estimate
+        by the inverse of that constant, as it should: $\phi / w_i$ is what
+        is identified.
 
         Parameters
         ----------
@@ -512,31 +530,41 @@ class ExponentialDispersionModel(metaclass=ABCMeta):
             Predicted mean.
 
         sample_weight : array-like, shape (n_samples,), optional (default=1)
-            Weights or exposure to which variance is inversely proportional.
+            Precision weights $w_i$, i.e., weights or exposure to which the
+            variance is inversely proportional:
+            $\mathrm{var}(Y_i) = \phi v(\mu_i) / w_i$.
 
         ddof : int, optional (default=1)
             Degrees of freedom consumed by the model for `mu`.
 
         method = {'pearson', 'deviance'}, optional (default='pearson')
             Whether to base the estimate on the Pearson residuals or the deviance.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=1)
+            Frequency weights $f_i$, i.e., the number of times each row is
+            observed. A row with frequency weight $f_i$ is equivalent to $f_i$
+            identical rows.
         """
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
+        y, mu, sample_weight, freq_weight = _as_float_arrays(
+            y, mu, sample_weight, freq_weight
+        )
+        weights = _combine_weights(sample_weight, freq_weight)
 
         if method == "pearson":
-            pearson_residuals = ((y - mu) ** 2) / self.unit_variance(mu)
-            if sample_weight is None:
-                numerator = pearson_residuals.sum()
-            else:
-                numerator = np.dot(pearson_residuals, sample_weight)
+            numerator = self._pearson_chi2(y, mu, weights)
         elif method == "deviance":
-            numerator = self.deviance(y, mu, sample_weight)
+            numerator = self.deviance(y, mu, weights)
         else:
             raise NotImplementedError(f"Method {method} hasn't been implemented.")
 
+        return numerator / (_effective_nobs(len(y), sample_weight, freq_weight) - ddof)
+
+    def _pearson_chi2(self, y, mu, sample_weight) -> float:
+        """Compute the (weighted) sum of squared Pearson residuals."""
+        pearson_residuals = ((y - mu) ** 2) / self.unit_variance(mu)
         if sample_weight is None:
-            return numerator / (len(y) - ddof)
-        else:
-            return numerator / (sample_weight.sum() - ddof)
+            return pearson_residuals.sum()
+        return np.dot(pearson_residuals, sample_weight)
 
 
 class TweedieDistribution(ExponentialDispersionModel):
@@ -711,7 +739,9 @@ class TweedieDistribution(ExponentialDispersionModel):
             link, factor, cur_eta, X_dot_d, y, sample_weight, eta_out, mu_out
         )
 
-    def log_likelihood(self, y, mu, sample_weight=None, dispersion=None) -> float:
+    def log_likelihood(
+        self, y, mu, sample_weight=None, dispersion=None, *, freq_weight=None
+    ) -> float:
         r"""Compute the log likelihood.
 
         For `1 < p < 2`, we use the series approximation by Dunn and Smyth
@@ -726,52 +756,56 @@ class TweedieDistribution(ExponentialDispersionModel):
             Predicted mean.
 
         sample_weight : array-like, shape (n_samples,), optional (default=1)
-            Sample weights.
+            Precision weights $w_i$. Observation $i$ follows the distribution
+            with dispersion $\phi / w_i$. For `p = 1`, where the dispersion is
+            fixed, the unit log likelihoods are multiplied by $w_i$ instead.
 
         dispersion : float, optional (default=None)
             Dispersion parameter $\phi$. Estimated if `None`.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=1)
+            Frequency weights, i.e., the number of times each row is observed.
         """
         p = self.power
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-        sample_weight = np.ones_like(y) if sample_weight is None else sample_weight
+        y, mu, sample_weight, freq_weight = _as_float_arrays(
+            y, mu, sample_weight, freq_weight
+        )
 
         if (p != 1) and (dispersion is None):
-            dispersion = self.dispersion(y, mu, sample_weight)
+            dispersion = self.dispersion(y, mu, sample_weight, freq_weight=freq_weight)
+
+        var_weight = np.ones_like(y) if sample_weight is None else sample_weight
+        freq_weight = np.ones_like(y) if freq_weight is None else freq_weight
 
         if p == 0:
-            return normal_log_likelihood(y, sample_weight, mu, float(dispersion))
+            return normal_log_likelihood(
+                y, freq_weight, var_weight, mu, float(dispersion)
+            )
         if p == 1:
             # NOTE: the dispersion parameter is only necessary to convey
             # type information on account of a bug in Cython
-            return poisson_log_likelihood(y, sample_weight, mu, 1.0)
+            return poisson_log_likelihood(y, freq_weight * var_weight, mu, 1.0)
         elif p == 2:
-            return gamma_log_likelihood(y, sample_weight, mu, float(dispersion))
+            return gamma_log_likelihood(
+                y, freq_weight, var_weight, mu, float(dispersion)
+            )
         elif p < 2:
             return tweedie_log_likelihood(
-                y, sample_weight, mu, float(p), float(dispersion)
+                y, freq_weight, var_weight, mu, float(p), float(dispersion)
             )
         elif p == 3:
-            return inv_gaussian_log_likelihood(y, sample_weight, mu, float(dispersion))
+            return inv_gaussian_log_likelihood(
+                y, freq_weight, var_weight, mu, float(dispersion)
+            )
         else:
             raise NotImplementedError
 
-    def dispersion(  # noqa D
-        self, y, mu, sample_weight=None, ddof=1, method="pearson"
-    ) -> float:
+    def _pearson_chi2(self, y, mu, sample_weight) -> float:  # noqa D
         p = self.power  # noqa: F841
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-
-        if method == "pearson":
-            formula = "((y - mu) ** 2) / (mu ** p)"
-            if sample_weight is None:
-                return numexpr.evaluate(formula).sum() / (len(y) - ddof)
-            else:
-                formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
-
-        return super().dispersion(
-            y, mu, sample_weight=sample_weight, ddof=ddof, method=method
-        )
+        formula = "((y - mu) ** 2) / (mu ** p)"
+        if sample_weight is not None:
+            formula = f"sample_weight * {formula}"
+        return numexpr.evaluate(formula).sum()
 
 
 class NormalDistribution(ExponentialDispersionModel):
@@ -844,7 +878,9 @@ class NormalDistribution(ExponentialDispersionModel):
             link, factor, cur_eta, X_dot_d, y, sample_weight, eta_out, mu_out
         )
 
-    def log_likelihood(self, y, mu, sample_weight=None, dispersion=None) -> float:
+    def log_likelihood(
+        self, y, mu, sample_weight=None, dispersion=None, *, freq_weight=None
+    ) -> float:
         r"""Compute the log likelihood.
 
         Parameters
@@ -856,35 +892,24 @@ class NormalDistribution(ExponentialDispersionModel):
             Predicted mean.
 
         sample_weight : array-like, shape (n_samples,), optional (default=1)
-            Sample weights.
+            Precision weights $w_i$. Observation $i$ follows the distribution
+            with dispersion $\phi / w_i$.
 
         dispersion : float, optional (default=None)
             Dispersion parameter $\phi$. Estimated if `None`.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=1)
+            Frequency weights, i.e., the number of times each row is observed.
         """
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-        sample_weight = np.ones_like(y) if sample_weight is None else sample_weight
-
-        if dispersion is None:
-            dispersion = self.dispersion(y, mu, sample_weight)
-
-        return normal_log_likelihood(y, sample_weight, mu, float(dispersion))
-
-    def dispersion(  # noqa D
-        self, y, mu, sample_weight=None, ddof=1, method="pearson"
-    ) -> float:
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-
-        if method == "pearson":
-            formula = "(y - mu) ** 2"
-            if sample_weight is None:
-                return numexpr.evaluate(formula).sum() / (len(y) - ddof)
-            else:
-                formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
-
-        return super().dispersion(
-            y, mu, sample_weight=sample_weight, ddof=ddof, method=method
+        return _dispersion_family_log_likelihood(
+            self, normal_log_likelihood, y, mu, sample_weight, dispersion, freq_weight
         )
+
+    def _pearson_chi2(self, y, mu, sample_weight) -> float:  # noqa D
+        formula = "(y - mu) ** 2"
+        if sample_weight is not None:
+            formula = f"sample_weight * {formula}"
+        return numexpr.evaluate(formula).sum()
 
 
 class PoissonDistribution(ExponentialDispersionModel):
@@ -957,7 +982,9 @@ class PoissonDistribution(ExponentialDispersionModel):
             link, factor, cur_eta, X_dot_d, y, sample_weight, eta_out, mu_out
         )
 
-    def log_likelihood(self, y, mu, sample_weight=None, dispersion=None) -> float:
+    def log_likelihood(
+        self, y, mu, sample_weight=None, dispersion=None, *, freq_weight=None
+    ) -> float:
         r"""Compute the log likelihood.
 
         Parameters
@@ -969,35 +996,31 @@ class PoissonDistribution(ExponentialDispersionModel):
             Predicted mean.
 
         sample_weight : array-like, shape (n_samples,), optional (default=1)
-            Sample weights.
+            Precision weights. As the dispersion of the Poisson distribution is
+            fixed, the unit log likelihoods are multiplied by the weights.
 
         dispersion : float, optional (default=None)
-            Dispersion parameter $\phi$. Estimated if `None`.
+            Ignored.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=1)
+            Frequency weights, i.e., the number of times each row is observed.
         """
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-        sample_weight = np.ones_like(y) if sample_weight is None else sample_weight
+        y, mu, sample_weight, freq_weight = _as_float_arrays(
+            y, mu, sample_weight, freq_weight
+        )
+        weights = _combine_weights(sample_weight, freq_weight)
+        weights = np.ones_like(y) if weights is None else weights
 
         # NOTE: the dispersion parameter is only necessary to convey
         # type information on account of a bug in Cython
 
-        return poisson_log_likelihood(y, sample_weight, mu, 1.0)
+        return poisson_log_likelihood(y, weights, mu, 1.0)
 
-    def dispersion(  # noqa D
-        self, y, mu, sample_weight=None, ddof=1, method="pearson"
-    ) -> float:
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-
-        if method == "pearson":
-            formula = "((y - mu) ** 2) / mu"
-            if sample_weight is None:
-                return numexpr.evaluate(formula).sum() / (len(y) - ddof)
-            else:
-                formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
-
-        return super().dispersion(
-            y, mu, sample_weight=sample_weight, ddof=ddof, method=method
-        )
+    def _pearson_chi2(self, y, mu, sample_weight) -> float:  # noqa D
+        formula = "((y - mu) ** 2) / mu"
+        if sample_weight is not None:
+            formula = f"sample_weight * {formula}"
+        return numexpr.evaluate(formula).sum()
 
 
 class GammaDistribution(ExponentialDispersionModel):
@@ -1070,7 +1093,9 @@ class GammaDistribution(ExponentialDispersionModel):
             link, factor, cur_eta, X_dot_d, y, sample_weight, eta_out, mu_out
         )
 
-    def log_likelihood(self, y, mu, sample_weight=None, dispersion=None) -> float:
+    def log_likelihood(
+        self, y, mu, sample_weight=None, dispersion=None, *, freq_weight=None
+    ) -> float:
         r"""Compute the log likelihood.
 
         Parameters
@@ -1082,35 +1107,24 @@ class GammaDistribution(ExponentialDispersionModel):
             Predicted mean.
 
         sample_weight : array-like, shape (n_samples,), optional (default=1)
-            Sample weights.
+            Precision weights $w_i$. Observation $i$ follows the distribution
+            with dispersion $\phi / w_i$.
 
         dispersion : float, optional (default=None)
             Dispersion parameter $\phi$. Estimated if `None`.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=1)
+            Frequency weights, i.e., the number of times each row is observed.
         """
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-        sample_weight = np.ones_like(y) if sample_weight is None else sample_weight
-
-        if dispersion is None:
-            dispersion = self.dispersion(y, mu, sample_weight)
-
-        return gamma_log_likelihood(y, sample_weight, mu, float(dispersion))
-
-    def dispersion(  # noqa D
-        self, y, mu, sample_weight=None, ddof=1, method="pearson"
-    ) -> float:
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-
-        if method == "pearson":
-            formula = "((y - mu) ** 2) / (mu ** 2)"
-            if sample_weight is None:
-                return numexpr.evaluate(formula).sum() / (len(y) - ddof)
-            else:
-                formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
-
-        return super().dispersion(
-            y, mu, sample_weight=sample_weight, ddof=ddof, method=method
+        return _dispersion_family_log_likelihood(
+            self, gamma_log_likelihood, y, mu, sample_weight, dispersion, freq_weight
         )
+
+    def _pearson_chi2(self, y, mu, sample_weight) -> float:  # noqa D
+        formula = "((y - mu) ** 2) / (mu ** 2)"
+        if sample_weight is not None:
+            formula = f"sample_weight * {formula}"
+        return numexpr.evaluate(formula).sum()
 
 
 class InverseGaussianDistribution(ExponentialDispersionModel):
@@ -1180,7 +1194,9 @@ class InverseGaussianDistribution(ExponentialDispersionModel):
             link, factor, cur_eta, X_dot_d, y, sample_weight, eta_out, mu_out
         )
 
-    def log_likelihood(self, y, mu, sample_weight=None, dispersion=None) -> float:
+    def log_likelihood(
+        self, y, mu, sample_weight=None, dispersion=None, *, freq_weight=None
+    ) -> float:
         r"""Compute the log likelihood.
 
         Parameters
@@ -1192,35 +1208,30 @@ class InverseGaussianDistribution(ExponentialDispersionModel):
             Predicted mean.
 
         sample_weight : array-like, shape (n_samples,), optional (default=1)
-            Sample weights.
+            Precision weights $w_i$. Observation $i$ follows the distribution
+            with dispersion $\phi / w_i$.
 
         dispersion : float, optional (default=None)
             Dispersion parameter $\phi$. Estimated if `None`.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=1)
+            Frequency weights, i.e., the number of times each row is observed.
         """
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-        sample_weight = np.ones_like(y) if sample_weight is None else sample_weight
-
-        if dispersion is None:
-            dispersion = self.dispersion(y, mu, sample_weight)
-
-        return inv_gaussian_log_likelihood(y, sample_weight, mu, float(dispersion))
-
-    def dispersion(  # noqa D
-        self, y, mu, sample_weight=None, ddof=1, method="pearson"
-    ) -> float:
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-
-        if method == "pearson":
-            formula = "((y - mu) ** 2) / (mu ** 3)"
-            if sample_weight is None:
-                return numexpr.evaluate(formula).sum() / (len(y) - ddof)
-            else:
-                formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
-
-        return super().dispersion(
-            y, mu, sample_weight=sample_weight, ddof=ddof, method=method
+        return _dispersion_family_log_likelihood(
+            self,
+            inv_gaussian_log_likelihood,
+            y,
+            mu,
+            sample_weight,
+            dispersion,
+            freq_weight,
         )
+
+    def _pearson_chi2(self, y, mu, sample_weight) -> float:  # noqa D
+        formula = "((y - mu) ** 2) / (mu ** 3)"
+        if sample_weight is not None:
+            formula = f"sample_weight * {formula}"
+        return numexpr.evaluate(formula).sum()
 
 
 class GeneralizedHyperbolicSecant(ExponentialDispersionModel):
@@ -1308,7 +1319,9 @@ class BinomialDistribution(ExponentialDispersionModel):
             link, factor, cur_eta, X_dot_d, y, sample_weight, eta_out, mu_out
         )
 
-    def log_likelihood(self, y, mu, sample_weight=None, dispersion=1) -> float:
+    def log_likelihood(
+        self, y, mu, sample_weight=None, dispersion=1, *, freq_weight=None
+    ) -> float:
         """Compute the log likelihood.
 
         Parameters
@@ -1320,30 +1333,24 @@ class BinomialDistribution(ExponentialDispersionModel):
             Predicted mean.
 
         sample_weight : array-like, shape (n_samples,), optional (default=1)
-            Sample weights.
+            Precision weights. As the dispersion of the binomial distribution
+            is fixed, the unit log likelihoods are multiplied by the weights.
 
         dispersion : float, optional (default=1)
             Ignored.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=1)
+            Frequency weights, i.e., the number of times each row is observed.
         """
+        weights = _combine_weights(sample_weight, freq_weight)
         ll = special.xlogy(y, mu) + special.xlogy(1 - y, 1 - mu)
-        return np.sum(ll) if sample_weight is None else np.dot(ll, sample_weight)
+        return np.sum(ll) if weights is None else np.dot(ll, weights)
 
-    def dispersion(  # noqa D
-        self, y, mu, sample_weight=None, ddof=1, method="pearson"
-    ) -> float:
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-
-        if method == "pearson":
-            formula = "((y - mu) ** 2) / (mu * (1 - mu))"
-            if sample_weight is None:
-                return numexpr.evaluate(formula).sum() / (len(y) - ddof)
-            else:
-                formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
-
-        return super().dispersion(
-            y, mu, sample_weight=sample_weight, ddof=ddof, method=method
-        )
+    def _pearson_chi2(self, y, mu, sample_weight) -> float:  # noqa D
+        formula = "((y - mu) ** 2) / (mu * (1 - mu))"
+        if sample_weight is not None:
+            formula = f"sample_weight * {formula}"
+        return numexpr.evaluate(formula).sum()
 
 
 class NegativeBinomialDistribution(ExponentialDispersionModel):
@@ -1454,7 +1461,9 @@ class NegativeBinomialDistribution(ExponentialDispersionModel):
             link, factor, cur_eta, X_dot_d, y, sample_weight, eta_out, mu_out
         )
 
-    def log_likelihood(self, y, mu, sample_weight=None, dispersion=1) -> float:
+    def log_likelihood(
+        self, y, mu, sample_weight=None, dispersion=1, *, freq_weight=None
+    ) -> float:
         r"""Compute the log likelihood.
 
         Parameters
@@ -1466,34 +1475,31 @@ class NegativeBinomialDistribution(ExponentialDispersionModel):
             Predicted mean.
 
         sample_weight : array-like, shape (n_samples,), optional (default=1)
-            Sample weights.
+            Precision weights. As the dispersion of the negative binomial
+            distribution is fixed, the unit log likelihoods are multiplied by
+            the weights.
 
         dispersion : float, optional (default=1.0)
             Ignored.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=1)
+            Frequency weights, i.e., the number of times each row is observed.
         """
         theta = self.theta
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-        sample_weight = np.ones_like(y) if sample_weight is None else sample_weight
-
-        return negative_binomial_log_likelihood(y, sample_weight, mu, float(theta), 1.0)
-
-    def dispersion(  # noqa D
-        self, y, mu, sample_weight=None, ddof=1, method="pearson"
-    ) -> float:
-        theta = self.theta  # noqa: F841
-        y, mu, sample_weight = _as_float_arrays(y, mu, sample_weight)
-
-        if method == "pearson":
-            formula = "((y - mu) ** 2) / (mu + theta * mu ** 2)"
-            if sample_weight is None:
-                return numexpr.evaluate(formula).sum() / (len(y) - ddof)
-            else:
-                formula = f"sample_weight * {formula}"
-                return numexpr.evaluate(formula).sum() / (sample_weight.sum() - ddof)
-
-        return super().dispersion(
-            y, mu, sample_weight=sample_weight, ddof=ddof, method=method
+        y, mu, sample_weight, freq_weight = _as_float_arrays(
+            y, mu, sample_weight, freq_weight
         )
+        weights = _combine_weights(sample_weight, freq_weight)
+        weights = np.ones_like(y) if weights is None else weights
+
+        return negative_binomial_log_likelihood(y, weights, mu, float(theta), 1.0)
+
+    def _pearson_chi2(self, y, mu, sample_weight) -> float:  # noqa D
+        theta = self.theta  # noqa: F841
+        formula = "((y - mu) ** 2) / (mu + theta * mu ** 2)"
+        if sample_weight is not None:
+            formula = f"sample_weight * {formula}"
+        return numexpr.evaluate(formula).sum()
 
 
 def get_one_over_variance(
@@ -1518,9 +1524,57 @@ def get_one_over_variance(
         if np.any(np.abs(eta) > max_float_for_exp):
             eta = np.clip(eta, -max_float_for_exp, max_float_for_exp)  # type: ignore
         return sample_weight * (np.exp(eta) + 2 + np.exp(-eta)) / dispersion
-    return 1.0 / distribution.variance(
-        mu, dispersion=dispersion, sample_weight=sample_weight
+    # Equal to 1 / variance, but well defined for rows with a zero weight.
+    return sample_weight / (distribution.unit_variance(mu) * dispersion)
+
+
+def _combine_weights(sample_weight, freq_weight):
+    """Combine precision and frequency weights into the weights of the objective.
+
+    Both kinds of weights enter the log likelihood, the deviance, the score and
+    the information matrix multiplicatively. They only differ in how many
+    observations they represent (see `_effective_nobs`).
+    """
+    if freq_weight is None:
+        return sample_weight
+    if sample_weight is None:
+        return freq_weight
+    return sample_weight * freq_weight
+
+
+def _effective_nobs(n_rows: int, sample_weight=None, freq_weight=None) -> float:
+    r"""Compute the number of observations.
+
+    The number of observations is $\sum_{i: w_i > 0} f_i$, where $w_i$ are the
+    precision weights and $f_i$ the frequency weights. A row with a zero weight
+    carries no information. Precision weights do not change the number of
+    observations, so the result is invariant to their scale.
+    """
+    if sample_weight is None:
+        if freq_weight is None:
+            return n_rows
+        return float(np.sum(freq_weight))
+    has_information = np.asarray(sample_weight) > 0
+    if freq_weight is None:
+        return int(np.count_nonzero(has_information))
+    return float(np.sum(np.asarray(freq_weight)[has_information]))
+
+
+def _dispersion_family_log_likelihood(
+    family, log_likelihood_fn, y, mu, sample_weight, dispersion, freq_weight
+) -> float:
+    """Log likelihood of a family whose dispersion is a free parameter."""
+    y, mu, sample_weight, freq_weight = _as_float_arrays(
+        y, mu, sample_weight, freq_weight
     )
+
+    if dispersion is None:
+        dispersion = family.dispersion(y, mu, sample_weight, freq_weight=freq_weight)
+
+    var_weight = np.ones_like(y) if sample_weight is None else sample_weight
+    freq_weight = np.ones_like(y) if freq_weight is None else freq_weight
+
+    return log_likelihood_fn(y, freq_weight, var_weight, mu, float(dispersion))
 
 
 def _as_float_arrays(*args):

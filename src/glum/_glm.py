@@ -28,6 +28,8 @@ from ._distribution import (
     NormalDistribution,
     PoissonDistribution,
     TweedieDistribution,
+    _combine_weights,
+    _effective_nobs,
     guess_intercept,
 )
 from ._formula import (
@@ -71,6 +73,7 @@ from ._utils import (
 from ._validation import (
     check_array_tabmat_compliant,
     check_bounds,
+    check_freq_weights,
     check_inequality_constraints,
     check_offset,
     check_weights,
@@ -1016,6 +1019,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         clusters: np.ndarray = None,
         expected_information=None,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight=None,
     ):
         """Get a table of of the regression coefficients.
 
@@ -1037,7 +1041,8 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         offset : array-like, optional, default=None
             Array with additive offsets.
         sample_weight : array-like, shape (n_samples,), optional, default=None
-            Individual weights for each sample.
+            Precision weights, i.e., weights or exposure to which the variance
+            is inversely proportional. Must be the weights used for fitting.
         dispersion : float, optional, default=None
             The dispersion parameter. Estimated if absent.
         robust : boolean, optional, default=None
@@ -1057,6 +1062,9 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             mapping from variable names to values is expected. By default,
             no context is added. Set `context=0` to make the calling scope
             available.
+        freq_weight : array-like, shape (n_samples,), optional, default=None
+            Frequency weights, i.e., the number of times each row is observed.
+            Must be the frequency weights used for fitting.
 
         Returns
         -------
@@ -1084,6 +1092,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             clusters=clusters,
             expected_information=expected_information,
             context=capture_context(context),
+            freq_weight=freq_weight,
         )
 
         significance_level = 1 - confidence_level
@@ -1124,6 +1133,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         clusters: np.ndarray = None,
         expected_information=None,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight=None,
     ) -> WaldTestResult:
         """Compute the Wald test statistic and p-value for a linear hypothesis.
 
@@ -1148,7 +1158,8 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             Target values. Can be omitted if a covariance matrix has already
             been computed.
         sample_weight : array-like, shape (n_samples,), optional, default=None
-            Individual weights for each sample.
+            Precision weights, i.e., weights or exposure to which the variance
+            is inversely proportional. Must be the weights used for fitting.
         offset : array-like, optional, default=None
             Array with additive offsets.
         R : np.ndarray, optional, default=None
@@ -1188,6 +1199,9 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             mapping from variable names to values is expected. By default,
             no context is added. Set `context=0` to make the calling scope
             available.
+        freq_weight : array-like, shape (n_samples,), optional, default=None
+            Frequency weights, i.e., the number of times each row is observed.
+            Must be the frequency weights used for fitting.
 
         Returns
         -------
@@ -1220,10 +1234,13 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             "clusters": clusters,
             "expected_information": expected_information,
             "context": capture_context(context),
+            "freq_weight": freq_weight,
         }
 
         if R is not None:
-            return self._wald_test_matrix(R=R, r=np.asarray(r), **kwargs)
+            return self._wald_test_matrix(
+                R=R, r=None if r is None else np.asarray(r), **kwargs
+            )
         if features is not None:
             return self._wald_test_feature_names(features=features, values=r, **kwargs)
         if terms is not None:
@@ -1395,6 +1412,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         expected_information=None,
         store_covariance_matrix=False,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight=None,
     ):
         """Calculate standard errors for generalized linear models.
 
@@ -1410,7 +1428,8 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             Target values. Can be omitted if a covariance matrix has already
             been computed.
         sample_weight : array-like, shape (n_samples,), optional, default=None
-            Individual weights for each sample.
+            Precision weights, i.e., weights or exposure to which the variance
+            is inversely proportional. Must be the weights used for fitting.
         offset : array-like, optional, default=None
             Array with additive offsets.
         mu : array-like, optional, default=None
@@ -1437,6 +1456,9 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             mapping from variable names to values is expected. By default,
             no context is added. Set `context=0` to make the calling scope
             available.
+        freq_weight : array-like, shape (n_samples,), optional, default=None
+            Frequency weights, i.e., the number of times each row is observed.
+            Must be the frequency weights used for fitting.
         """
         covariance_matrix = self.covariance_matrix(
             X=X,
@@ -1450,6 +1472,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             expected_information=expected_information,
             store_covariance_matrix=store_covariance_matrix,
             context=capture_context(context),
+            freq_weight=freq_weight,
         )
 
         return np.sqrt(covariance_matrix.diagonal())
@@ -1469,6 +1492,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         store_covariance_matrix=False,
         skip_checks=False,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight=None,
     ):
         """Calculate the covariance matrix for generalized linear models.
 
@@ -1489,7 +1513,11 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             Array with additive offsets.
 
         sample_weight : array-like, shape (n_samples,), optional, default=None
-            Individual weights for each sample.
+            Precision weights $w_i$, i.e., weights or exposure to which the
+            variance is inversely proportional:
+            $\\mathrm{var}(y_i) = \\phi \\times v(\\mu_i) / w_i$. They must be
+            the weights used for fitting. Rescaling them by a constant does not
+            change the covariance matrix.
 
         dispersion : float, optional, default=None
             The dispersion parameter. Estimated if absent.
@@ -1522,6 +1550,12 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             no context is added. Set `context=0` to make the calling scope
             available.
 
+        freq_weight : array-like, shape (n_samples,), optional, default=None
+            Frequency weights $f_i$, i.e., the number of times each row is
+            observed. They must be the frequency weights used for fitting. A
+            row with frequency weight $f_i$ yields the same covariance matrix as
+            $f_i$ identical rows (in the same cluster, if applicable).
+
         Notes
         -----
         We support three types of covariance matrices:
@@ -1537,21 +1571,29 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         The different types of covariance matrices use different approximation
         of these quantities.
 
+        Let $N = \\sum_{i: w_i > 0} f_i$ be the number of observations and
+        $p$ the number of estimated coefficients (including the intercept).
+
         The non-robust covariance matrix is computed as the inverse of the Fisher
-        information matrix. This assumes that the information matrix equality holds.
+        information matrix,
+        $\\hat{\\phi} (\\mathbf{X}^{T} \\mathbf{W} \\mathbf{X})^{-1}$. This
+        assumes that the information matrix equality holds. The estimate
+        $\\hat{\\phi}$ of the dispersion divides by $N - p$; no further
+        finite-sample correction is applied.
 
         The robust (HC-1) covariance matrix takes the form $\\mathbf{H}^{−1}
-        (\\hat{\\theta})\\mathbf{G}^{T}(\\hat{\\theta})\\mathbf{G}(\\hat{\\theta})
+        (\\hat{\\theta})\\mathbf{G}^{T}\\mathbf{F}\\mathbf{G}
         \\mathbf{H}^{−1}(\\hat{\\theta})$ where $\\mathbf{H}$ is the empirical
-        Hessian and $\\mathbf{G}$ is the gradient. We apply a finite-sample
+        Hessian, $\\mathbf{G}$ is the matrix of per-row scores and $\\mathbf{F}$
+        is the diagonal matrix of frequency weights. We apply a finite-sample
         correction of $\\frac{N}{N-p}$.
 
         The clustered covariance matrix uses a similar approach to the robust (HC-1)
-        covariance matrix. However, instead of using $\\mathbf{G}^{T}(
-        \\hat{\\theta}\\mathbf{G}(\\hat{\\theta})$ directly, we first sum over
-        all the groups first. The finite-sample correction is affected as well,
-        becoming $\\frac{M}{M-1}\\frac{N}{N-p}$ where $M$ is the number
-        of groups.
+        covariance matrix. However, instead of using $\\mathbf{G}^{T}
+        \\mathbf{F}\\mathbf{G}$ directly, we first sum the frequency-weighted
+        scores within each cluster. The finite-sample correction is affected as
+        well, becoming $\\frac{M}{M-1}\\frac{N-1}{N-p}$ where $M$ is the number
+        of clusters with at least one observation with a positive weight.
 
         References
         ----------
@@ -1617,6 +1659,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                     or mu is not None
                     or offset is not None
                     or sample_weight is not None
+                    or freq_weight is not None
                     or dispersion is not None
                     or robust is not None
                     or clusters is not None
@@ -1657,20 +1700,39 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                 X.dtype,
                 force_all_finite=self.force_all_finite,
             )
+            freq_weight = check_freq_weights(
+                freq_weight,
+                sample_weight,
+                y.shape[0],
+                X.dtype,
+                force_all_finite=self.force_all_finite,
+            )
             offset = check_offset(offset, y.shape[0], X.dtype)
 
-        sum_weights = np.sum(sample_weight)  # type: ignore
+        # Precision and frequency weights enter the information matrix and the
+        # scores in the same way. They differ in the number of observations
+        # they represent, and in how the robust "meat" is formed (see below).
+        weights = _combine_weights(sample_weight, freq_weight)
+        n_obs = _effective_nobs(y.shape[0], sample_weight, freq_weight)
+        n_params = X.shape[1] + int(self.fit_intercept)
 
         mu = self.predict(X, offset=offset) if mu is None else np.asanyarray(mu)
 
+        if n_obs <= n_params and (
+            dispersion is None or _robust or clusters is not None
+        ):
+            raise ValueError(
+                f"The number of observations ({n_obs}) must exceed the number of "
+                f"parameters ({n_params}) to estimate the covariance matrix."
+            )
+
         if dispersion is None:
-            # sample_weight here need to be non-normalized to count the number
-            # of observations.
             dispersion = self._family_instance.dispersion(
                 y,
                 mu,
                 sample_weight=sample_weight,
-                ddof=X.shape[1] + self.fit_intercept,
+                freq_weight=freq_weight,
+                ddof=n_params,
                 method="pearson",
             )
 
@@ -1692,48 +1754,71 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                 X,
                 y,
                 mu,
-                sample_weight,
-                dispersion,
-                self.fit_intercept,
-            )
-            gradient = self._family_instance._score_matrix(
-                self._link_instance,
-                X,
-                y,
-                mu,
-                sample_weight,
+                weights,
                 dispersion,
                 self.fit_intercept,
             )
             if clusters is not None:
-                n_groups = len(np.unique(clusters))
-                grouped_gradient = _group_sum(clusters, gradient)
+                # Copies of a row belong to the same cluster, so the cluster
+                # score is the frequency-weighted sum of the row scores.
+                gradient = self._family_instance._score_matrix(
+                    self._link_instance,
+                    X,
+                    y,
+                    mu,
+                    weights,
+                    dispersion,
+                    self.fit_intercept,
+                )
+                cluster_codes = np.unique(np.asarray(clusters), return_inverse=True)[
+                    1
+                ].ravel()
+                grouped_gradient = _group_sum(cluster_codes, gradient)
                 inner_part = grouped_gradient.T @ grouped_gradient
+                # Clusters without any observation carry no information.
+                n_groups = len(np.unique(cluster_codes[weights > 0]))
+                if n_groups < 2:
+                    raise ValueError(
+                        "At least two clusters with observations are required to "
+                        "compute clustered standard errors."
+                    )
                 correction = (n_groups / (n_groups - 1)) * (
-                    (sum_weights - 1)
-                    / (sum_weights - self.n_features_in_ - int(self.fit_intercept))
+                    (n_obs - 1) / (n_obs - n_params)
                 )
             else:
-                inner_part = gradient.sandwich(np.ones_like(y, dtype=X.dtype))
-                correction = sum_weights / (
-                    sum_weights - self.n_features_in_ - int(self.fit_intercept)
+                # Each copy of a row contributes its own outer product of scores,
+                # so the "meat" is linear in the frequency weights and quadratic
+                # in the precision weights.
+                gradient = self._family_instance._score_matrix(
+                    self._link_instance,
+                    X,
+                    y,
+                    mu,
+                    sample_weight,
+                    dispersion,
+                    self.fit_intercept,
                 )
+                inner_part = gradient.sandwich(
+                    np.ones_like(y, dtype=X.dtype)
+                    if freq_weight is None
+                    else np.asarray(freq_weight, dtype=X.dtype)
+                )
+                correction = n_obs / (n_obs - n_params)
             vcov = linalg.solve(oim, linalg.solve(oim, safe_toarray(inner_part)).T)
             vcov *= correction
         else:
+            # The dispersion estimate already divides by n_obs - n_params, so no
+            # further finite-sample correction is applied.
             fisher = self._family_instance._fisher_information(
                 self._link_instance,
                 X,
                 y,
                 mu,
-                sample_weight,
+                weights,
                 dispersion,
                 self.fit_intercept,
             )
             vcov = linalg.inv(safe_toarray(fisher))
-            vcov *= sum_weights / (
-                sum_weights - self.n_features_in_ - int(self.fit_intercept)
-            )
 
         if store_covariance_matrix:
             self.covariance_matrix_ = vcov
@@ -1751,6 +1836,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         offset: Optional[ArrayLike] = None,
         *,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight: Optional[VectorLike] = None,
     ):
         """Compute $D^2$, the percentage of deviance explained.
 
@@ -1774,7 +1860,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             True values of target.
 
         sample_weight : array-like, shape (n_samples,), optional (default=None)
-            Sample weights.
+            Precision weights.
 
         offset : array-like, shape (n_samples,), optional (default=None)
 
@@ -1786,12 +1872,19 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             no context is added. Set `context=0` to make the calling scope
             available.
 
+        freq_weight : array-like, shape (n_samples,), optional (default=None)
+            Frequency weights, i.e., the number of times each row is observed.
+
         Returns
         -------
         float
             D^2 of self.predict(X) w.r.t. y.
         """
         sample_weight = check_weights(sample_weight, y.shape[0], y.dtype)
+        freq_weight = check_freq_weights(
+            freq_weight, sample_weight, y.shape[0], y.dtype
+        )
+        sample_weight = _combine_weights(sample_weight, freq_weight)
 
         mu = self.predict(X, offset=offset, context=context)
         y_mean: float = np.average(y, weights=sample_weight)
@@ -1975,6 +2068,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         offset: Optional[VectorLike],
         force_all_finite,
         context: Optional[Mapping[str, Any]] = None,
+        freq_weight: Optional[VectorLike] = None,
     ) -> tuple[
         tm.MatrixBase,
         np.ndarray,
@@ -1983,7 +2077,16 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         float,
         Union[str, np.ndarray, Any],
         Union[str, np.ndarray, Any],
+        np.ndarray,
+        Optional[np.ndarray],
     ]:
+        """Validate and convert the arguments of `fit`.
+
+        Returns `X`, `y`, the normalized weights of the objective (precision
+        times frequency weights, summing to one), `offset`, the sum of the
+        weights before normalization, `P1`, `P2`, and the validated precision
+        and frequency weights (the latter `None` if not given).
+        """
         dtype = [np.float64, np.float32]
         stype = ["csc"] if self.solver == "irls-cd" else ["csc", "csr"]
 
@@ -2163,15 +2266,26 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             force_all_finite=force_all_finite,
         )
 
+        freq_weight = check_freq_weights(
+            freq_weight,
+            sample_weight,
+            y.shape[0],  # type: ignore
+            X.dtype,
+            force_all_finite=force_all_finite,
+        )
+
         offset = check_offset(offset, y.shape[0], X.dtype)  # type: ignore
 
+        # Precision and frequency weights enter the deviance in the same way.
         # IMPORTANT NOTE: Since we want to minimize
-        # 1/(2*sum(sample_weight)) * deviance + L1 + L2,
-        # deviance = sum(sample_weight * unit_deviance),
+        # 1/(2*sum(weights)) * deviance + L1 + L2,
+        # deviance = sum(weights * unit_deviance),
         # we rescale weights such that sum(weights) = 1 and this becomes
         # 1/2*deviance + L1 + L2 with deviance=sum(weights * unit_deviance)
-        weights_sum: float = np.sum(sample_weight)  # type: ignore
-        sample_weight = sample_weight / weights_sum
+        var_weight = sample_weight
+        weights = _combine_weights(var_weight, freq_weight)
+        weights_sum: float = np.sum(weights)  # type: ignore
+        weights = weights / weights_sum
 
         # Convert to wrapper matrix types
         with ignore_tabmat_copy_warning():
@@ -2180,7 +2294,17 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         self.feature_names_ = X.get_names(type="column", missing_prefix="_col_")  # type: ignore
         self.term_names_ = X.get_names(type="term", missing_prefix="_col_")
 
-        return X, y, sample_weight, offset, weights_sum, P1, P2  # type: ignore
+        return (  # type: ignore
+            X,
+            y,
+            weights,
+            offset,
+            weights_sum,
+            P1,
+            P2,
+            var_weight,
+            freq_weight,
+        )
 
     def _warn_if_saturated(self, X, coef: np.ndarray, offset) -> None:
         """Warn if the fitted values are numerically 0 or 1 for many observations.
@@ -2729,6 +2853,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         # TODO: take out weights_sum (or use it properly)
         weights_sum: Optional[float] = None,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight: Optional[ArrayLike] = None,
     ):
         """Fit a Generalized Linear Model.
 
@@ -2749,13 +2874,17 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
             Target values.
 
         sample_weight : array-like, shape (n_samples,), optional (default=None)
-            Individual weights w_i for each sample. Note that, for an
+            Precision weights w_i for each sample, i.e., weights or exposure to
+            which the variance is inversely proportional. Note that, for an
             Exponential Dispersion Model (EDM), one has
             $\\mathrm{var}(y_i) = \\phi \\times v(mu) / w_i$.
             If $y_i \\sim EDM(\\mu, \\phi / w_i)$, then
             $\\sum w_i y_i / \\sum w_i \\sim EDM(\\mu, \\phi / \\sum w_i)$,
             i.e. the mean of $y$ is a weighted average with weights equal
-            to `sample_weight`.
+            to `sample_weight`. Each row counts as one observation, whatever
+            its weight, so that rescaling the weights by a constant changes
+            neither the estimates nor the standard errors. Use `freq_weight`
+            if a row stands for several observations.
 
         offset: array-like, shape (n_samples,), optional (default=None)
             Added to linear predictor. An offset of 3 will increase expected
@@ -2781,6 +2910,14 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
 
         weights_sum: float, optional (default=None)
 
+        freq_weight : array-like, shape (n_samples,), optional (default=None)
+            Frequency weights f_i for each sample, i.e., the number of times each
+            row is observed. Fitting with frequency weights is equivalent to
+            fitting on a dataset in which row i is repeated f_i times: this
+            holds for the estimates, the dispersion, the standard errors and the
+            information criteria. Frequency weights may be combined with
+            `sample_weight`; the objective then uses their product.
+
         Returns
         -------
         self
@@ -2799,11 +2936,14 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
             weights_sum,
             P1,
             P2,
+            var_weight,
+            freq_weight,
         ) = self._set_up_and_check_fit_args(
             X,
             y,
             sample_weight,
             offset,
+            freq_weight=freq_weight,
             force_all_finite=self.force_all_finite,
             context=capture_context(context),
         )
@@ -2985,7 +3125,8 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
                 X=X.unstandardize(),
                 y=y,
                 offset=offset,
-                sample_weight=sample_weight * weights_sum,
+                sample_weight=var_weight,
+                freq_weight=freq_weight,
                 robust=getattr(self, "robust", True),
                 clusters=clusters,
                 expected_information=getattr(self, "expected_information", False),
@@ -3001,10 +3142,16 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         y: VectorLike,
         sample_weight: Optional[ArrayLike] = None,
         context: Optional[Mapping[str, Any]] = None,
-    ):
+        freq_weight: Optional[ArrayLike] = None,
+    ) -> dict[str, Optional[float]]:
         """
-        Computes and stores the model's degrees of freedom, the 'aic', 'aicc'
-        and 'bic' information criteria.
+        Computes the model's degrees of freedom, the 'aic', 'aicc' and 'bic'
+        information criteria.
+
+        The number of observations $n$ entering the 'aicc' and the 'bic' is
+        $\\sum_{i: w_i > 0} f_i$, where $w_i$ are the precision weights and
+        $f_i$ the frequency weights. The log likelihood treats observation $i$
+        as $f_i$ draws from the distribution with dispersion $\\phi / w_i$.
 
         The model's degrees of freedom are used to calculate the effective
         number of parameters. This uses the claim by [2] and [3] that, for
@@ -3031,16 +3178,23 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
 
         ddof = np.sum(np.abs(self.coef_) > np.finfo(self.coef_.dtype).eps)  # type: ignore
         k_params = ddof + self.fit_intercept
-        nobs = X.shape[0]
+        n_rows = X.shape[0]
 
-        if nobs != self._num_obs:
+        if n_rows != self._num_obs:
             raise ValueError(
                 "The same dataset that was used for training should also be used for "
                 "the computation of information criteria."
             )
 
+        y = np.asarray(y, dtype=np.float64).ravel()
+        sample_weight = check_weights(sample_weight, n_rows, y.dtype)
+        freq_weight = check_freq_weights(freq_weight, sample_weight, n_rows, y.dtype)
+        nobs = _effective_nobs(n_rows, sample_weight, freq_weight)
+
         mu = self.predict(X, context=context)
-        ll = self.family_instance.log_likelihood(y, mu, sample_weight=sample_weight)
+        ll = self.family_instance.log_likelihood(
+            y, mu, sample_weight=sample_weight, freq_weight=freq_weight
+        )
 
         aic = -2 * ll + 2 * k_params
         bic = -2 * ll + np.log(nobs) * k_params
@@ -3050,9 +3204,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         else:
             aicc = None
 
-        self._info_criteria = {"aic": aic, "aicc": aicc, "bic": bic}
-
-        return True
+        return {"aic": aic, "aicc": aicc, "bic": bic}
 
     def aic(
         self,
@@ -3061,6 +3213,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         sample_weight: Optional[ArrayLike] = None,
         *,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight: Optional[ArrayLike] = None,
     ):
         """
         Akaike's information criteria. Computed as:
@@ -3079,7 +3232,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
             Same data as used in 'fit'
 
         sample_weight : array-like, shape (n_samples,), optional (default=None)
-            Same data as used in 'fit'
+             Same data as used in 'fit'
 
         context : Optional[Union[int, Mapping[str, Any]]], default=None
             The context to add to the evaluation context of the formula with,
@@ -3088,8 +3241,13 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
             mapping from variable names to values is expected. By default,
             no context is added. Set `context=0` to make the calling scope
             available.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=None)
+             Same data as used in 'fit'
         """
-        return self._get_info_criteria("aic", X, y, sample_weight, context=context)
+        return self._get_info_criteria(
+            "aic", X, y, sample_weight, context=context, freq_weight=freq_weight
+        )
 
     def aicc(
         self,
@@ -3098,13 +3256,15 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         sample_weight: Optional[ArrayLike] = None,
         *,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight: Optional[ArrayLike] = None,
     ):
         """
         Second-order Akaike's information criteria (or small sample AIC).
         Computed as:
         $-2\\log\\hat{\\mathcal{L}} + 2\\hat{k} + \\frac{2k(k+1)}{n-k-1}$
         where $\\hat{\\mathcal{L}}$ is the maximum likelihood estimate of
-        the model, $n$ is the number of training instances, and
+        the model, $n$ is the number of observations
+        ($\\sum_{i: w_i > 0} f_i$ with frequency weights $f_i$), and
         $\\hat{k}$ is the effective number of parameters. See
         `_compute_information_criteria` for more information on the computation
         of $\\hat{k}$.
@@ -3127,8 +3287,13 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
             mapping from variable names to values is expected. By default,
             no context is added. Set `context=0` to make the calling scope
             available.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=None)
+             Same data as used in 'fit'
         """
-        aicc = self._get_info_criteria("aicc", X, y, sample_weight, context=context)
+        aicc = self._get_info_criteria(
+            "aicc", X, y, sample_weight, context=context, freq_weight=freq_weight
+        )
 
         if not aicc:
             msg = "Model degrees of freedom should be more than training data points."
@@ -3143,12 +3308,14 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         sample_weight: Optional[ArrayLike] = None,
         *,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight: Optional[ArrayLike] = None,
     ):
         """
         Bayesian information criterion. Computed as:
         $-2\\log\\hat{\\mathcal{L}} + k\\log(n)$ where
         $\\hat{\\mathcal{L}}$ is the maximum likelihood estimate of the
-        model, $n$ is the number of training instances, and
+        model, $n$ is the number of observations
+        ($\\sum_{i: w_i > 0} f_i$ with frequency weights $f_i$), and
         $\\hat{k}$ is the effective number of parameters. See
         `_compute_information_criteria` for more information on the computation
         of $\\hat{k}$.
@@ -3171,8 +3338,13 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
             mapping from variable names to values is expected. By default,
             no context is added. Set `context=0` to make the calling scope
             available.
+
+        freq_weight : array-like, shape (n_samples,), optional (default=None)
+             Same data as used in 'fit'
         """
-        return self._get_info_criteria("bic", X, y, sample_weight, context=context)
+        return self._get_info_criteria(
+            "bic", X, y, sample_weight, context=context, freq_weight=freq_weight
+        )
 
     def _get_info_criteria(
         self,
@@ -3181,13 +3353,17 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         y: VectorLike,
         sample_weight: Optional[ArrayLike] = None,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        freq_weight: Optional[ArrayLike] = None,
     ):
         skl.utils.validation.check_is_fitted(self, "coef_")
 
         context_: Optional[Mapping[str, Any]] = capture_context(context)
 
-        if not hasattr(self, "_info_criteria"):
-            self._compute_information_criteria(X, y, sample_weight, context=context_)
+        # Not cached: the criteria depend on the data and weights passed here,
+        # and a cache would go stale when the model is refit.
+        info_criteria = self._compute_information_criteria(
+            X, y, sample_weight, context=context_, freq_weight=freq_weight
+        )
 
         if (
             self.alpha is None or (self.alpha is not None and self.alpha > 0)
@@ -3198,7 +3374,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
                 + "might not be well defined in these cases."
             )
 
-        return self._info_criteria[crit]
+        return info_criteria[crit]
 
 
 def get_family(

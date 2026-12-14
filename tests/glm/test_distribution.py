@@ -332,16 +332,16 @@ def test_poisson_deviance_dispersion_loglihood(weighted):
         wgts = None
 
     x = np.ones((len(y), 1))
-    mu = regressor.fit(x, y, sample_weight=wgts).predict(x)
+    mu = regressor.fit(x, y, freq_weight=wgts).predict(x)
     family = regressor._family_instance
 
     ll = family.log_likelihood(
         y,
         mu,
-        sample_weight=wgts,
+        freq_weight=wgts,
         # R bases dispersion on the deviance for log_likelihood
         dispersion=family.dispersion(
-            y, mu, sample_weight=wgts, method="deviance", ddof=0
+            y, mu, freq_weight=wgts, method="deviance", ddof=0
         ),
     )
 
@@ -351,7 +351,7 @@ def test_poisson_deviance_dispersion_loglihood(weighted):
 
     # higher tolerance for the dispersion parameter because of numerical precision
     np.testing.assert_approx_equal(
-        family.dispersion(y, mu, sample_weight=wgts), 1.416679, significant=5
+        family.dispersion(y, mu, freq_weight=wgts), 1.416679, significant=5
     )
 
 
@@ -380,22 +380,22 @@ def test_gamma_deviance_dispersion_loglihood(weighted):
         wgts = None
 
     x = np.ones((len(y), 1))
-    mu = regressor.fit(x, y, sample_weight=wgts).predict(x)
+    mu = regressor.fit(x, y, freq_weight=wgts).predict(x)
     family = regressor._family_instance
 
     ll = family.log_likelihood(
         y,
         mu,
-        sample_weight=wgts,
+        freq_weight=wgts,
         # R bases dispersion on the deviance for log_likelihood
         dispersion=family.dispersion(
-            y, mu, sample_weight=wgts, method="deviance", ddof=0
+            y, mu, freq_weight=wgts, method="deviance", ddof=0
         ),
     )
 
     np.testing.assert_approx_equal(regressor.coef_[0], 0.8754687)
     np.testing.assert_approx_equal(
-        family.dispersion(y, mu, sample_weight=wgts), 0.2256944
+        family.dispersion(y, mu, freq_weight=wgts), 0.2256944
     )
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 1.012285)
     np.testing.assert_approx_equal(ll, -7.057068)
@@ -427,21 +427,21 @@ def test_gaussian_deviance_dispersion_loglihood(family, weighted):
         wgts = None
 
     x = np.ones((len(y), 1))
-    mu = regressor.fit(x, y, sample_weight=wgts).predict(x)
+    mu = regressor.fit(x, y, freq_weight=wgts).predict(x)
     family = regressor._family_instance
 
     ll = family.log_likelihood(
         y,
         mu,
-        sample_weight=wgts,
+        freq_weight=wgts,
         # R bases dispersion on the deviance for log_likelihood
         dispersion=family.dispersion(
-            y, mu, sample_weight=wgts, method="deviance", ddof=0
+            y, mu, freq_weight=wgts, method="deviance", ddof=0
         ),
     )
 
     np.testing.assert_approx_equal(regressor.coef_[0], 0.2)
-    np.testing.assert_approx_equal(family.dispersion(y, mu, sample_weight=wgts), 1.7)
+    np.testing.assert_approx_equal(family.dispersion(y, mu, freq_weight=wgts), 1.7)
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 6.8)
     np.testing.assert_approx_equal(ll, -7.863404)
 
@@ -474,16 +474,16 @@ def test_tweedie_deviance_dispersion_loglihood(weighted):
         wgts = None
 
     x = np.ones((len(y), 1))
-    mu = regressor.fit(x, y, sample_weight=wgts).predict(x)
+    mu = regressor.fit(x, y, freq_weight=wgts).predict(x)
     family = regressor._family_instance
 
     ll = family.log_likelihood(
         y,
         mu,
-        sample_weight=wgts,
+        freq_weight=wgts,
         # R bases dispersion on the deviance for log_likelihood
         dispersion=family.dispersion(
-            y, mu, sample_weight=wgts, method="deviance", ddof=0
+            y, mu, freq_weight=wgts, method="deviance", ddof=0
         ),
     )
 
@@ -493,7 +493,7 @@ def test_tweedie_deviance_dispersion_loglihood(weighted):
 
     # higher tolerance for the dispersion parameter because of numerical precision
     np.testing.assert_approx_equal(
-        family.dispersion(y, mu, sample_weight=wgts), 1.293318, significant=5
+        family.dispersion(y, mu, freq_weight=wgts), 1.293318, significant=5
     )
 
 
@@ -522,21 +522,21 @@ def test_binomial_deviance_dispersion_loglihood(weighted):
         wgts = None
 
     x = np.ones((len(y), 1))
-    mu = regressor.fit(x, y, sample_weight=wgts).predict(x)
+    mu = regressor.fit(x, y, freq_weight=wgts).predict(x)
     family = regressor._family_instance
 
     # R bases dispersion on the deviance for log_likelihood
     ll = family.log_likelihood(
         y,
         mu,
-        sample_weight=wgts,
+        freq_weight=wgts,
         dispersion=family.dispersion(
-            y, mu, sample_weight=wgts, method="deviance", ddof=0
+            y, mu, freq_weight=wgts, method="deviance", ddof=0
         ),
     )
 
     np.testing.assert_approx_equal(regressor.coef_[0], -0.4054651)
-    np.testing.assert_approx_equal(family.dispersion(y, mu, sample_weight=wgts), 1.25)
+    np.testing.assert_approx_equal(family.dispersion(y, mu, freq_weight=wgts), 1.25)
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 6.730117)
     np.testing.assert_approx_equal(ll, -3.365058)
 
@@ -594,22 +594,22 @@ def test_negative_binomial_deviance_dispersion_loglihood(weighted):
         wgts = None
 
     x = np.ones((len(y), 1))
-    mu = regressor.fit(x, y, sample_weight=wgts).predict(x)
+    mu = regressor.fit(x, y, freq_weight=wgts).predict(x)
     family = regressor._family_instance
 
     # R bases dispersion on the deviance for log_likelihood
     ll = family.log_likelihood(
         y,
         mu,
-        sample_weight=wgts,
+        freq_weight=wgts,
         dispersion=family.dispersion(
-            y, mu, sample_weight=wgts, method="deviance", ddof=0
+            y, mu, freq_weight=wgts, method="deviance", ddof=0
         ),
     )
 
     np.testing.assert_approx_equal(regressor.coef_[0], -0.9162907)
     np.testing.assert_approx_equal(
-        family.dispersion(y, mu, sample_weight=wgts), 0.53571, significant=5
+        family.dispersion(y, mu, freq_weight=wgts), 0.53571, significant=5
     )
     np.testing.assert_approx_equal(family.deviance(y, mu, sample_weight=wgts), 2.830597)
     np.testing.assert_approx_equal(ll, -4.187887)

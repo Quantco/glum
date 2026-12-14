@@ -76,10 +76,22 @@ Minimizing the deviance $\sum_i w_i\, d(y_i, \mu_i)$ is therefore equivalent to 
 The dispersion only matters for inference (standard errors, likelihood values). The orthogonality of $\beta$ and $\phi$ in an EDM (their Fisher information is block-diagonal) means that estimating the dispersion adds no first-order variance to $\hat{\beta}$. Standard errors can therefore be computed from the known-dispersion formula using a consistent estimate $\hat{\phi}$. If $\phi$ is not given, it is estimated after the fit from the Pearson residuals (`jorgensen`, §3.5):
 
 $$
-\hat{\phi} = \frac{1}{\sum_i w_i - k} \sum_i w_i \frac{(y_i - \hat{\mu}_i)^2}{v(\hat{\mu}_i)},
+\hat{\phi} = \frac{1}{n - k} \sum_i f_i w_i \frac{(y_i - \hat{\mu}_i)^2}{v(\hat{\mu}_i)},
+\qquad n = \sum_{i: w_i > 0} f_i,
 $$
 
-where $k$ is the number of estimated coefficients. The denominator treats the weights as frequency weights, i.e. a row with weight 3 counts as three observations. If the weights are instead precision weights, such as exposures, $\hat{\phi}$ estimates $\phi \cdot n / \sum_i w_i$ rather than $\phi$. With the current implementation, the standard errors also depend on the scale of precision weights; see [#1050](https://github.com/Quantco/glum/issues/1050). See [`ExponentialDispersionModel.dispersion`][glum.ExponentialDispersionModel.dispersion], which also offers a deviance-based estimator.
+where $k$ is the number of estimated coefficients and $n$ the number of observations. See [`ExponentialDispersionModel.dispersion`][glum.ExponentialDispersionModel.dispersion], which also offers a deviance-based estimator.
+
+### Precision weights and frequency weights
+
+`glum` supports two kinds of weights, like the `var_weights` and `freq_weights` of statsmodels' `GLM`:
+
+- `sample_weight` are **precision weights** $w_i$, such as exposures: $\mathrm{var}(Y_i) = \phi\, v(\mu_i) / w_i$. Each row is one observation, whatever its weight. Rescaling the weights by a constant changes neither the estimates nor the standard errors; it only rescales $\hat{\phi}$, which is identified up to the scale of $w$. Rows with $w_i = 0$ carry no information and do not count as observations.
+- `freq_weight` are **frequency weights** $f_i$: row $i$ stands for $f_i$ identical observations. Fitting with frequency weights gives the same estimates, dispersion, standard errors (non-robust, robust and clustered) and information criteria as fitting on the data with row $i$ repeated $f_i$ times.
+
+Both kinds of weights enter the objective, the score and the Fisher information as the product $f_i w_i$. They differ in the number of observations $n$, which enters the dispersion estimate, the finite-sample corrections of the robust and clustered covariance matrices, the `bic` and the `aicc`, and in the robust covariance matrix, whose "meat" $\sum_i f_i\, s_i s_i^\top$ (with $s_i$ the score of row $i$ under its precision weight) is linear in the frequency weights. The log likelihood of the normal, gamma, inverse Gaussian and Tweedie distributions is $\sum_i f_i\, \ell(y_i; \mu_i, \phi / w_i)$. For distributions whose dispersion is fixed (Poisson, binomial, negative binomial), precision weights change the variance away from that of the distribution, and the log likelihood is the quasi-likelihood $\sum_i f_i w_i\, \ell(y_i; \mu_i)$.
+
+The non-robust covariance matrix is $\hat{\phi}\,(X^\top W X)^{-1}$ with $W$ the working weights; as $\hat{\phi}$ already divides by $n - k$, no further correction is applied. The robust covariance matrix is HC1, with correction $n / (n - k)$, and the clustered covariance matrix uses $\frac{G}{G - 1} \frac{n - 1}{n - k}$, where $G$ counts the clusters with at least one observation.
 
 ## Optimizers/solvers
 

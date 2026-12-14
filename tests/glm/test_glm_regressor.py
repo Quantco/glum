@@ -1750,11 +1750,8 @@ def test_ols_std_errors(regression_data):
     mdl_sm = sm.OLS(endog=y, exog=sm.add_constant(X))
 
     # nonrobust
-    # Here, statsmodels does not do a degree of freedom adjustment,
-    # so we manually add it.
     ourse = mdl.std_errors(X=X, y=y, robust=False)
-    corr = len(y) / (len(y) - X.shape[1] - 1)
-    smse = mdl_sm.fit(cov_type="nonrobust").bse * np.sqrt(corr)
+    smse = mdl_sm.fit(cov_type="nonrobust").bse
     np.testing.assert_allclose(ourse, smse, rtol=1e-8)
 
     # robust
@@ -1796,16 +1793,15 @@ def test_array_std_errors(regression_data, family, fit_intercept):
     else:
         mdl_sm = sm.GLM(endog=y, exog=X, family=sm_family)
 
-    # Here, statsmodels does not do a degree of freedom adjustment,
-    # so we manually add it for nonrobust and robust errors
-
     # nonrobust
     ourse = mdl.std_errors(X=X, y=y, dispersion=dispersion, robust=False)
-    corr = len(y) / (len(y) - X.shape[1] - int(fit_intercept))
-    smse = mdl_sm.fit(cov_type="nonrobust").bse * np.sqrt(corr)
+    smse = mdl_sm.fit(cov_type="nonrobust").bse
     np.testing.assert_allclose(ourse, smse, rtol=1e-4)
 
     # robust
+    # Here, statsmodels' GLM does not do a degree of freedom adjustment,
+    # so we manually add it.
+    corr = len(y) / (len(y) - X.shape[1] - int(fit_intercept))
     ourse = mdl.std_errors(X=X, y=y, robust=True)
     smse = mdl_sm.fit(cov_type="HC1").bse * np.sqrt(corr)
     np.testing.assert_allclose(ourse, smse, rtol=1e-4)
@@ -1875,10 +1871,8 @@ def test_inputtype_std_errors(regression_data, categorical, split, fit_intercept
         mdl_sm = sm.OLS(endog=y, exog=X_sm)
 
     # nonrobust
-    # manually add dof adjustment in statsmodels
     ourse = mdl.std_errors(X=X, y=y, robust=False)
-    corr = len(y) / (len(y) - X_sm.shape[1] - fit_intercept)
-    smse = mdl_sm.fit(cov_type="nonrobust").bse * np.sqrt(corr)
+    smse = mdl_sm.fit(cov_type="nonrobust").bse
     np.testing.assert_allclose(ourse, smse, rtol=1e-8)
 
     # robust
@@ -1974,19 +1968,16 @@ def test_wald_test_matrix(regression_data, family, fit_intercept, R, r):
     else:
         mdl_sm = sm.GLM(endog=y, exog=X, family=sm_family)
 
-    # Here, statsmodels does not do a degree of freedom adjustment,
-    # so we manually add it for nonrobust and robust errors
+    # Here, statsmodels' GLM does not do a degree of freedom adjustment for
+    # robust errors, so we manually add it.
     corr = len(y) / (len(y) - X.shape[1] - int(fit_intercept))
 
     # nonrobust
-    # mdl.covariance_matrix_ = mdl_sm.fit(cov_type="nonrobust").cov_params()
     our_results = mdl._wald_test_matrix(
         R, r, X=X, y=y, dispersion=dispersion, robust=False
     )
     fit_sm = mdl_sm.fit(cov_type="nonrobust")
-    sm_results = fit_sm.wald_test(
-        (R, r), cov_p=fit_sm.cov_params() * corr, scalar=False
-    )
+    sm_results = fit_sm.wald_test((R, r), cov_p=fit_sm.cov_params(), scalar=False)
 
     np.testing.assert_allclose(
         our_results.test_statistic, sm_results.statistic[0], rtol=1e-3

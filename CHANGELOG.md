@@ -10,7 +10,24 @@ https://semver.org/spec/v2.0.0.html. The most important bits are:
 
 ## Unreleased
 
+**Breaking changes:**
+
+- `sample_weight` is now treated consistently as precision weights (weights or exposures to which the variance is inversely proportional) in all inference: each row counts as one observation, whatever its weight. Previously, the degrees-of-freedom terms used $\sum_i w_i$ as the number of observations, so standard errors depended on the scale of the weights, and robust standard errors were `NaN` for $\sum_i w_i \le k$ ([#1050](https://github.com/Quantco/glum/issues/1050)). If your weights count repeated observations, pass them as `freq_weight` to keep the previous dispersion and standard errors. Coefficients are unaffected. Concretely:
+    - [`ExponentialDispersionModel.dispersion`][glum.ExponentialDispersionModel.dispersion] divides by $n - \mathrm{ddof}$, where $n$ is the number of rows with a positive weight, instead of by $\sum_i w_i - \mathrm{ddof}$.
+    - The robust and clustered covariance matrices use $n$ instead of $\sum_i w_i$ in their finite-sample corrections.
+    - The `log_likelihood` methods of the normal, gamma, inverse Gaussian and Tweedie distributions evaluate observation $i$ under the dispersion $\phi / w_i$, instead of multiplying its log likelihood by $w_i$. This changes `aic`, `aicc` and `bic` of weighted models. The `bic` and `aicc` also use $n$ instead of the number of rows. For the Poisson, binomial and negative binomial distributions, whose dispersion is fixed, the weights still multiply the log likelihood.
+- The non-robust covariance matrix no longer applies the finite-sample correction $N / (N - k)$ on top of the dispersion estimate, which already divides by $N - k$. Non-robust standard errors therefore shrink by a factor of $\sqrt{(N - k) / N}$, also for unweighted models, and now match R's `summary.glm` and statsmodels.
+
+**New feature:**
+
+- Added a `freq_weight` argument for frequency weights to [`GeneralizedLinearRegressor.fit`][glum.GeneralizedLinearRegressor.fit], [`GeneralizedLinearRegressorCV.fit`][glum.GeneralizedLinearRegressorCV.fit], `covariance_matrix`, `std_errors`, `coef_table`, `wald_test`, `score`, `aic`, `aicc`, `bic`, and to the `dispersion` and `log_likelihood` methods of the distributions. A row with frequency weight $f_i$ is equivalent to $f_i$ identical rows: estimates, dispersion, non-robust, robust and clustered standard errors and information criteria all match a fit on the expanded data. Frequency weights can be combined with `sample_weight`, like the `freq_weights` and `var_weights` of statsmodels' `GLM`.
+
 **Bug fix:**
+
+- Fixed `aic`, `aicc` and `bic` returning values cached from the first call, even after refitting the model or when called with different data or weights.
+- Fixed the covariance matrix producing a divide-by-zero warning for rows with a zero weight.
+- Fixed clustered standard errors failing unless `clusters` contained consecutive integer codes starting at zero. Any labels now work, and clusters whose observations all have a zero weight no longer count towards the number of clusters.
+- Fixed [`wald_test`][glum.GeneralizedLinearRegressor.wald_test] raising an `IndexError` when called with `R` but without `r`.
 
 - Fixed the check that `P2` is positive semi-definite rejecting valid matrices, such as graph Laplacians, whose smallest eigenvalue is zero. The tolerance for eigenvalues that are negative due to rounding errors now scales with the size and magnitude of `P2`. Also fixed the check crashing for sparse `P2` matrices with 2000 or more rows.
 - Fixed the line search of the IRLS solvers rejecting good steps near the optimum of L1-penalized or bounded problems. When the change in the objective was too small to measure, it compared the L1 norm of the gradient, which does not vanish at the optimum of such problems. It now compares the minimum-norm subgradient, the quantity the convergence check uses.

@@ -215,3 +215,35 @@ def check_weights(
         raise ValueError("Sample weights must not all be zero.")
 
     return sample_weight  # type: ignore
+
+
+def check_freq_weights(
+    freq_weight: typing.Optional[typing.Union[float, VectorLike]],
+    sample_weight: typing.Optional[np.ndarray],
+    n_samples: int,
+    dtype,
+    force_all_finite: bool = True,
+) -> typing.Optional[np.ndarray]:
+    """Check frequency weights.
+
+    Frequency weights must satisfy the same conditions as sample weights.
+    In addition, at least one row must have both a positive frequency and a
+    positive precision weight. Returns `None` if `freq_weight` is `None`.
+    """
+    if freq_weight is None:
+        return None
+    try:
+        freq_weight = check_weights(
+            freq_weight, n_samples, dtype, force_all_finite=force_all_finite
+        )
+    except ValueError as err:
+        raise ValueError(
+            str(err).replace("Sample weights", "Frequency weights")
+        ) from err
+    if sample_weight is not None and not np.any(
+        (freq_weight > 0) & (np.asarray(sample_weight) > 0)
+    ):
+        raise ValueError(
+            "The product of frequency weights and sample weights must not be all zero."
+        )
+    return freq_weight
