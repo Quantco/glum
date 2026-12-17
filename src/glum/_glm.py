@@ -2238,6 +2238,13 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
     while `alpha` corresponds to the lambda parameter in glmnet.
     Specifically, `l1_ratio = 1` is the lasso penalty.
 
+    `alpha` and `l1_ratio` have the same meaning as in scikit-learn's
+    `ElasticNet`, `PoissonRegressor`, `GammaRegressor` and `TweedieRegressor`.
+    In contrast, scikit-learn's `LogisticRegression` and `Ridge` do not divide
+    the loss by `sum(s)`. Their `alpha` (and `1 / C` for `LogisticRegression`)
+    corresponds to `alpha * sum(s)` here, which is `alpha * n_samples` without
+    `sample_weight`.
+
     Read more in [background][background].
 
     Parameters
