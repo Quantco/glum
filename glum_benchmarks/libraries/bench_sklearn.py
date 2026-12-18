@@ -2,6 +2,8 @@ import warnings
 from typing import Any, Optional, Union
 
 import numpy as np
+import sklearn
+from packaging.version import Version
 from scipy import sparse as sps
 from sklearn.linear_model import (
     ElasticNet,
@@ -15,6 +17,19 @@ from glum_benchmarks.util import (
     benchmark_convergence_tolerance,
     runtime,
 )
+
+# scikit-learn 1.10 deprecates `C` of `LogisticRegression` in favor of `alpha = 1 / C`.
+# It also adds L1 and elastic net penalties to `TweedieRegressor` and the solvers
+# "newton-cd" and "newton-cd-gram", which `LogisticRegression` can use as well.
+SKLEARN_GE_1_10 = Version(sklearn.__version__).release >= (1, 10)
+
+
+def _newton_cd_solver(n_samples: int, n_features: int) -> str:
+    """Pick the solver that ``solver="auto"`` picks for ``l1_ratio > 0``.
+
+    We spell the rule out because scikit-learn may change what "auto" selects.
+    """
+    return "newton-cd-gram" if n_samples >= n_features else "newton-cd"
 
 
 def _build_and_fit(model_class, model_args, fit_args):
@@ -82,16 +97,25 @@ def sklearn_bench(
                 "precompute": True,
             }
     elif distribution == "binomial":
-        # # sklearn uses sum(loss), glum uses mean(loss), so C = 1 / (alpha * n_samples)
-        C_value = 1.0 / (alpha * n_samples) if alpha > 0 else 1e10
+        # sklearn uses sum(loss), glum uses mean(loss), so the sklearn penalty is
+        # alpha * n_samples, i.e. C = 1 / (alpha * n_samples).
+        if SKLEARN_GE_1_10:
+            strength_kwargs = {"alpha": alpha * n_samples}
+        else:
+            strength_kwargs = {"C": 1.0 / (alpha * n_samples) if alpha > 0 else 1e10}
 
         # Newton-Cholesky is best choice for n_samples >> n_features
-        # For saga to work, we need to scale the features
-        solver = "newton-cholesky" if l1_ratio == 0.0 else "saga"
+        if l1_ratio == 0.0:
+            solver = "newton-cholesky"
+        elif SKLEARN_GE_1_10:
+            solver = _newton_cd_solver(*dat["X"].shape)
+        else:
+            # For saga to work, we need to scale the features
+            solver = "saga"
 
         model_class = LogisticRegression
         model_args = {
-            "C": C_value,
+            **strength_kwargs,
             "l1_ratio": l1_ratio,
             "solver": solver,
             "fit_intercept": True,
@@ -105,15 +129,17 @@ def sklearn_bench(
         elif distribution == "gamma":
             power = 2.0
 
-        # sklearn's TweedieRegressor only supports L2 regularization
-        if l1_ratio > 0:
+        # Before 1.10, sklearn's TweedieRegressor only supports L2 regularization
+        if l1_ratio > 0 and not SKLEARN_GE_1_10:
             warnings.warn(
-                f"sklearn only supports L2 regularization for {distribution}, skipping."
+                f"sklearn < 1.10 only supports L2 regularization for {distribution}, "
+                "skipping."
             )
             return result
 
         # Use Newton-Cholesky as it is best choice for n_samples >> n_features and
-        # one-hot encoded categorical features
+        # one-hot encoded categorical features. With an L1 penalty, use the
+        # Newton solver with a coordinate descent inner solver.
         model_class = TweedieRegressor
         model_args = {
             "power": power,
@@ -122,6 +148,9 @@ def sklearn_bench(
             "tol": benchmark_convergence_tolerance,
             "solver": "newton-cholesky",
         }
+        if l1_ratio > 0:
+            model_args["l1_ratio"] = l1_ratio
+            model_args["solver"] = _newton_cd_solver(*dat["X"].shape)
 
     fit_args = {"X": dat["X"], "y": dat["y"]}
 
