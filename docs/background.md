@@ -79,7 +79,7 @@ $$
 \hat{\phi} = \frac{1}{\sum_i w_i - k} \sum_i w_i \frac{(y_i - \hat{\mu}_i)^2}{v(\hat{\mu}_i)},
 $$
 
-where $k$ is the number of estimated coefficients. The denominator treats the weights as frequency weights, i.e. a row with weight 3 counts as three observations. If the weights are instead precision weights, such as exposures, $\hat{\phi}$ estimates $\phi \cdot n / \sum_i w_i$ rather than $\phi$. With the current implementation, the standard errors also depend on the scale of precision weights; see [#1050](https://github.com/Quantco/glum/issues/1050). See [`ExponentialDispersionModel.dispersion`][glum.ExponentialDispersionModel.dispersion], which also offers a deviance-based estimator.
+where $k$ is the number of estimated coefficients. The degrees of freedom are driven by the number of observations, not by the sum of the weights: the denominator uses the count of observations with non-zero weight, $n$. This means the weights are treated as precision weights, i.e. a row with weight $w_i$ has variance $\phi \cdot v(\mu_i) / w_i$, so rescaling all weights does not change the estimated dispersion or the standard errors. See [`ExponentialDispersionModel.dispersion`][glum.ExponentialDispersionModel.dispersion], which also offers a deviance-based estimator.
 
 ## Optimizers/solvers
 
