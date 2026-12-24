@@ -125,14 +125,13 @@ $$
 
 The Fisher information is always positive semi-definite, which is not true in general for the true negative Hessian.
 
-For common combinations of distribution and link, `glum` has faster specialized implementations. Most of them compute the same Fisher information as the default; the exception is gamma and Tweedie with $1 < p < 2$ with a log link, which use the true negative Hessian:
+For common combinations of distribution and link, `glum` has faster specialized implementations. Most of them compute the same Fisher information as the default; the exceptions are gamma, Tweedie with $1 < p < 2$ and negative binomial with a log link, which use the true negative Hessian:
 
 | Distribution and link | Hessian used |
 | --- | --- |
 | Normal, identity; Poisson, log; binomial, logit | Fisher information, which equals the true negative Hessian for these canonical links |
 | Inverse Gaussian, log | Fisher information, since the true negative Hessian is not positive semi-definite in general |
-| Negative binomial, log | Fisher information |
-| Gamma, log; Tweedie with $1 < p < 2$, log | true negative Hessian, which is positive semi-definite in these cases |
+| Gamma, log; Tweedie with $1 < p < 2$, log; negative binomial, log | true negative Hessian, which is positive semi-definite in these cases |
 
 ### Coordinate Descent
 With an L1 penalty, we use the `irls-cd` solver where the inner solver finds the minimum of the quadratic using coordinate descent. We exit the inner loop when the quadratic problem's gradient is small. The classic reference here is the `glmnet` paper.
