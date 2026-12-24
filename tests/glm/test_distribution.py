@@ -243,7 +243,7 @@ def test_gradients(family, link):
         (TweedieDistribution(power=1.5), LogLink(), True),
         (TweedieDistribution(power=3), LogLink(), False),
         (TweedieDistribution(power=4.5), LogLink(), False),
-        (NegativeBinomialDistribution(theta=1.0), LogLink(), False),
+        (NegativeBinomialDistribution(theta=1.0), LogLink(), True),
     ],
     ids=lambda args: args.__class__.__name__,
 )
