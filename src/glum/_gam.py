@@ -1,0 +1,1242 @@
+"""Generalized additive models: penalized smooth terms with automatic smoothing."""
+
+import copy
+import warnings
+from collections.abc import Mapping, Sequence
+from typing import Any, Optional, Union
+
+import formulaic
+import narwhals.stable.v2 as nw
+import numpy as np
+import pandas as pd
+import tabmat as tm
+from scipy import linalg, optimize, special
+
+from ._distribution import (
+    BinomialDistribution,
+    ExponentialDispersionModel,
+    GammaDistribution,
+    InverseGaussianDistribution,
+    NegativeBinomialDistribution,
+    NormalDistribution,
+    PoissonDistribution,
+    TweedieDistribution,
+    get_one_over_variance,
+)
+from ._formula import (
+    _build_monotonic_constraints,
+    _resolve_monotonic_constraints_from_model_spec,
+    capture_context,
+)
+from ._glm import GeneralizedLinearRegressor
+from ._linalg import _safe_sandwich_dot
+from ._link import IdentityLink, Link, LogitLink, LogLink
+from ._smooth import SMOOTH_TRANSFORMS, SmoothTerm, collect_smooth_terms
+from ._typing import ArrayLike
+from ._utils import (
+    _one_over_var_inf_to_val,
+    standardize,
+    unstandardize,
+)
+from ._validation import check_bounds, check_inequality_constraints
+
+# Bounds on log smoothing parameters during estimation. The upper bound is
+# mgcv's efs.lspmax.
+_LOG_SP_MAX = 15.0
+_LOG_SP_MIN = -25.0
+# Largest change of a log smoothing parameter in one EFS step.
+_MAX_LOG_STEP = 5.0
+
+
+def _merge_context(context: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    merged = dict(SMOOTH_TRANSFORMS)
+    if context:
+        merged.update(context)
+    return merged
+
+
+def _has_known_dispersion(family: ExponentialDispersionModel) -> bool:
+    if isinstance(
+        family,
+        (PoissonDistribution, BinomialDistribution, NegativeBinomialDistribution),
+    ):
+        return True
+    return isinstance(family, TweedieDistribution) and family.power == 1
+
+
+class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
+    """Generalized additive model with penalized smooth terms.
+
+    Smooth terms are declared in the formula with `s()` (one covariate) and
+    `te()` (tensor products of several covariates). Each smooth has a
+    penalty on its wiggliness and a smoothing parameter that is estimated by
+    restricted maximum likelihood (REML), using the extended Fellner-Schall
+    method of Wood and Fasiolo (2017). Bases, penalties and identifiability
+    constraints follow R's mgcv, so that smoothing parameters and fits are
+    comparable.
+
+    The objective for fixed smoothing parameters $\\lambda_j$ is the
+    penalized deviance
+
+    $$
+    D(\\beta) + \\sum_j \\lambda_j \\beta' S_j \\beta + \\alpha \\sum_i s_i
+    \\lVert \\beta_{\\text{parametric}} \\rVert^2,
+    $$
+
+    where $S_j$ are the smooth penalties and the last term is an optional
+    ridge penalty on the parametric (non-smooth) coefficients.
+
+    Parameters
+    ----------
+    formula : formulaic.FormulaSpec
+        A formula with smooth terms, e.g.
+        `"y ~ s(age) + s(income, k=20, bs='cr') + te(lat, lon) + C(region)"`.
+        Smooth terms:
+
+        - `s(x, k=10, bs="ps", m=None, by=None, sp=None, select=False)`:
+          `bs` is `"ps"` (P-splines), `"cr"` (cubic regression splines),
+          `"cc"` (cyclic cubic) or `"re"` (random effect of a factor).
+          `by` gives one smooth per level of a factor, or a varying
+          coefficient for a numeric variable.
+        - `te(x, z, ..., k=5, bs="cr", m=None, sp=None, select=False)`:
+          tensor product smooth with one smoothing parameter per covariate.
+
+    family, link
+        As for [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+    fit_intercept : bool, optional (default=True)
+        Whether to fit an intercept. Smooth terms are constrained to sum to
+        zero over the training data, so they need an intercept.
+    smoothing : {"reml", "fixed"}, optional (default="reml")
+        How smoothing parameters are chosen. `"reml"` estimates them (except
+        those fixed through `sp`). `"fixed"` uses `sp` for all of them.
+    optimizer : {"bfgs", "efs"}, optional (default="bfgs")
+        How the REML criterion is optimized. `"efs"` uses extended
+        Fellner-Schall updates only. These are cheap and exact at the optimum
+        for the Gaussian family with identity link, but for other families
+        they ignore the dependence of the IRLS weights on the smoothing
+        parameters. `"bfgs"` starts from the EFS solution and minimizes the
+        exact Laplace-approximate REML criterion with L-BFGS-B and analytic
+        gradients, which matches mgcv's default `method = "REML"`.
+    sp : sequence of float or mapping, optional (default=None)
+        Fixed smoothing parameters, either one value per penalty in the order
+        of `smooth_terms_` or a mapping from term labels (`"s(x1)"`) to a
+        value or a list of values. Values given in the formula (`s(x, sp=1)`)
+        take precedence.
+    alpha : float, optional (default=0)
+        Ridge penalty on the parametric coefficients, on glum's scale (that
+        is, relative to the deviance divided by the sum of weights).
+    max_outer_iter : int, optional (default=200)
+        Maximum number of smoothing parameter updates.
+    outer_tol : float, optional (default=1e-6)
+        Convergence tolerance on the change of log smoothing parameters and of
+        the REML score.
+    drop_first : bool, optional (default=True)
+        Drop the first level of categorical parametric terms. Parametric terms
+        are not penalized, so this is needed with an intercept. Random effects
+        (`s(g, bs="re")`) always keep all levels.
+    robust : bool, optional (default=False)
+        Whether `covariance_matrix` returns a sandwich (robust) estimate
+        instead of the Bayesian posterior covariance.
+    gradient_tol : float, optional (default=1e-8)
+        Gradient tolerance of the inner (IRLS) solver.
+
+    Other parameters are as for
+    [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+
+    Attributes
+    ----------
+    smooth_terms_ : list of SmoothTerm
+        The smooth terms with their columns, penalties, estimated smoothing
+        parameters (`sp`) and effective degrees of freedom (`edf`).
+    sp_ : numpy.ndarray
+        All smoothing parameters, in the order of `smooth_terms_`, on mgcv's
+        scale.
+    edf_ : numpy.ndarray
+        Effective degrees of freedom per coefficient (intercept first if
+        `fit_intercept`).
+    edf_total_ : float
+        Total effective degrees of freedom.
+    scale_ : float
+        Estimated (or known) dispersion.
+    reml_score_ : float
+        Negative log restricted likelihood (Laplace approximation), as mgcv
+        reports for `method = "REML"`.
+    covariance_matrix_ : numpy.ndarray
+        Bayesian posterior covariance of the coefficients (mgcv's `Vp`).
+    n_outer_iter_ : int
+        Number of smoothing parameter updates.
+
+    References
+    ----------
+    - Wood, S. N. (2017). Generalized Additive Models: An Introduction with R,
+      2nd ed. CRC Press.
+    - Wood, S. N. and Fasiolo, M. (2017). A generalized Fellner-Schall method
+      for smoothing parameter optimization with application to Tweedie
+      location, scale and shape models. Biometrics 73(4).
+    - Eilers, P. H. C. and Marx, B. D. (1996). Flexible smoothing with
+      B-splines and penalties. Statistical Science 11(2).
+    """
+
+    def __init__(
+        self,
+        *,
+        formula: Optional[formulaic.FormulaSpec] = None,
+        family: Union[str, ExponentialDispersionModel] = "normal",
+        link: Union[str, Link] = "auto",
+        fit_intercept: bool = True,
+        smoothing: str = "reml",
+        optimizer: str = "bfgs",
+        sp: Optional[Union[Sequence[float], Mapping[str, Any]]] = None,
+        alpha: float = 0.0,
+        max_outer_iter: int = 200,
+        outer_tol: float = 1e-6,
+        solver: str = "auto",
+        max_iter: int = 100,
+        gradient_tol: Optional[float] = 1e-8,
+        step_size_tol: Optional[float] = None,
+        lower_bounds: Optional[np.ndarray] = None,
+        upper_bounds: Optional[np.ndarray] = None,
+        monotonic_constraints: Optional[Mapping[str, str]] = None,
+        drop_first: bool = True,
+        robust: bool = False,
+        expected_information: bool = False,
+        interaction_separator: str = ":",
+        categorical_format: str = "{name}[{category}]",
+        cat_missing_method: str = "fail",
+        cat_missing_name: str = "(MISSING)",
+        copy_X: Optional[bool] = None,
+        check_input: bool = True,
+        force_all_finite: bool = True,
+        verbose: int = 0,
+    ):
+        self.smoothing = smoothing
+        self.optimizer = optimizer
+        self.sp = sp
+        self.max_outer_iter = max_outer_iter
+        self.outer_tol = outer_tol
+        super().__init__(
+            alpha=alpha,
+            family=family,
+            link=link,
+            fit_intercept=fit_intercept,
+            solver=solver,
+            max_iter=max_iter,
+            gradient_tol=gradient_tol,
+            step_size_tol=step_size_tol,
+            lower_bounds=lower_bounds,
+            upper_bounds=upper_bounds,
+            monotonic_constraints=monotonic_constraints,
+            drop_first=drop_first,
+            robust=robust,
+            expected_information=expected_information,
+            formula=formula,
+            interaction_separator=interaction_separator,
+            categorical_format=categorical_format,
+            cat_missing_method=cat_missing_method,
+            cat_missing_name=cat_missing_name,
+            copy_X=copy_X,
+            check_input=check_input,
+            force_all_finite=force_all_finite,
+            verbose=verbose,
+        )
+
+    # Formula handling
+
+    def _convert_from_df(self, df, context: Optional[Mapping[str, Any]] = None):
+        return super()._convert_from_df(df, context=_merge_context(context))
+
+    def _validate_hyperparameters(self) -> None:
+        if self.formula is None:
+            raise ValueError(
+                "GeneralizedAdditiveRegressor requires a formula with smooth terms."
+            )
+        if self.smoothing not in ("reml", "fixed"):
+            raise ValueError(
+                f"smoothing must be 'reml' or 'fixed'; got {self.smoothing!r}."
+            )
+        if self.optimizer not in ("bfgs", "efs"):
+            raise ValueError(
+                f"optimizer must be 'bfgs' or 'efs'; got {self.optimizer!r}."
+            )
+        if not isinstance(self.max_outer_iter, int) or self.max_outer_iter < 1:
+            raise ValueError("max_outer_iter must be a positive integer.")
+        if not self.outer_tol > 0:
+            raise ValueError("outer_tol must be positive.")
+        if not isinstance(self.alpha, (int, float, np.number)) or self.alpha < 0:
+            raise ValueError("alpha must be a non-negative number.")
+        if self.solver not in ("auto", "irls-ls", "irls-cd", "irls-ls-monotonic"):
+            raise ValueError(
+                "GeneralizedAdditiveRegressor supports the solvers 'auto', 'irls-ls', "
+                f"'irls-cd' and 'irls-ls-monotonic'; got {self.solver!r}."
+            )
+        super()._validate_hyperparameters()
+
+    # Fitting
+
+    def fit(  # type: ignore[override]
+        self,
+        X: ArrayLike,
+        y: Optional[ArrayLike] = None,
+        sample_weight: Optional[ArrayLike] = None,
+        offset: Optional[ArrayLike] = None,
+        *,
+        context: Optional[Union[int, Mapping[str, Any]]] = None,
+    ):
+        """Fit the generalized additive model.
+
+        Parameters
+        ----------
+        X : DataFrame
+            Training data, containing the variables of the formula.
+        y : array-like, optional
+            Target values, if the formula is one-sided.
+        sample_weight : array-like, optional
+            Prior weights. As in mgcv, the variance of observation `i` is
+            `scale * V(mu_i) / sample_weight_i`.
+        offset : array-like, optional
+            Added to the linear predictor.
+        context : int or mapping, optional
+            Additional context for evaluating the formula (see
+            [`GeneralizedLinearRegressor.fit`][glum.GeneralizedLinearRegressor.fit]).
+
+        Returns
+        -------
+        self
+        """
+        self._validate_hyperparameters()
+        self._align_info_logs_emitted: set[str] = set()
+        if not nw.dependencies.is_into_dataframe(X):
+            raise TypeError("GeneralizedAdditiveRegressor requires a data frame X.")
+        for attr in ("_info_criteria",):
+            if hasattr(self, attr):
+                delattr(self, attr)
+
+        X, y, sample_weight, offset, weights_sum, _, _ = (
+            self._set_up_and_check_fit_args(
+                X,
+                y,
+                sample_weight,
+                offset,
+                force_all_finite=self.force_all_finite,
+                context=_merge_context(capture_context(context)),
+            )
+        )
+        assert isinstance(X, tm.MatrixBase)
+        self._set_up_for_fit(y)
+        self._solver = self._choose_solver()
+        if self._solver == "irls-ls-monotonic":
+            # The monotonic solver enforces constraints with a growing quadratic
+            # penalty and cannot reach very tight gradient tolerances.
+            self._gradient_tol = max(self._gradient_tol, 1e-5)
+
+        terms = collect_smooth_terms(self.X_model_spec_, self.feature_names_)
+        if not terms:
+            warnings.warn(
+                "The formula has no smooth terms; the model is a GLM.", stacklevel=2
+            )
+        self._resolve_fixed_sp(terms)
+
+        n_features = X.shape[1]
+        dtype = X.dtype
+        lower_bounds = check_bounds(self.lower_bounds, n_features, dtype)
+        upper_bounds = check_bounds(self.upper_bounds, n_features, dtype)
+        A_ineq, b_ineq = self._monotonic_constraints(terms, n_features, dtype)
+
+        X_std, col_means, col_stds, lower_bounds, upper_bounds, A_ineq, _, _ = (
+            standardize(
+                X,
+                sample_weight,
+                self._center_predictors,
+                False,
+                lower_bounds,
+                upper_bounds,
+                A_ineq,
+                np.zeros(n_features, dtype=dtype),
+                np.zeros(n_features, dtype=dtype),
+            )
+        )
+        self.col_means_, self.col_stds_ = col_means, col_stds
+        inv_col_stds = (
+            np.ones(n_features)
+            if col_stds is None
+            else _one_over_var_inf_to_val(col_stds, 1.0)
+        )
+
+        problem = _GamProblem(
+            model=self,
+            X=X,
+            X_std=X_std,
+            y=y,
+            weights=sample_weight * weights_sum,
+            weights_sum=weights_sum,
+            offset=offset,
+            terms=terms,
+            inv_col_stds=inv_col_stds,
+            lower_bounds=lower_bounds,
+            upper_bounds=upper_bounds,
+            A_ineq=A_ineq,
+            b_ineq=b_ineq,
+        )
+        coef = self._get_start_coef(
+            X_std,
+            y,
+            sample_weight,
+            offset,
+            col_means,
+            col_stds,
+            dtype=[np.float64, np.float32],
+        )
+        result = problem.run(coef)
+
+        self.intercept_ = result["intercept"]
+        self.coef_ = result["coef"]
+        self.sp_ = result["sp"]
+        self.scale_ = result["scale"]
+        self.edf_ = result["edf"]
+        self.edf_total_ = float(np.sum(result["edf"]))
+        self.reml_score_ = result["reml"]
+        self.n_outer_iter_ = result["n_outer_iter"]
+        self.converged_ = result["converged"]
+        self.covariance_matrix_ = result["Vp"]
+        self._Ve = result["Ve"]
+        self._penalty_matrix = result["S"]
+        self._fisher = result["F"]
+        self.smooth_terms_ = result["terms"]
+        self._num_obs = len(y)
+        if self.smoothing == "reml" and not self.converged_:
+            warnings.warn(
+                "Smoothing parameter estimation did not converge after "
+                f"{self.max_outer_iter} iterations.",
+                stacklevel=2,
+            )
+        return self
+
+    def _choose_solver(self) -> str:
+        if self.solver != "auto":
+            return self.solver
+        if self.monotonic_constraints is not None:
+            return "irls-ls-monotonic"
+        if self.lower_bounds is not None or self.upper_bounds is not None:
+            return "irls-cd"
+        return "irls-ls"
+
+    def _resolve_fixed_sp(self, terms: list[SmoothTerm]) -> None:
+        n_penalties = sum(len(t.penalties) for t in terms)
+        given: list[Optional[float]] = [None] * n_penalties
+        if isinstance(self.sp, Mapping):
+            known = {t.label for t in terms} | {t.expression for t in terms}
+            unknown = set(self.sp) - known
+            if unknown:
+                raise ValueError(
+                    f"sp refers to unknown smooth terms: {sorted(unknown)}."
+                )
+            pos = 0
+            for t in terms:
+                value = self.sp.get(t.label, self.sp.get(t.expression))
+                if value is not None:
+                    values = list(np.atleast_1d(np.asarray(value, dtype=float)))
+                    if len(values) != len(t.penalties):
+                        raise ValueError(
+                            f"sp for {t.label} needs {len(t.penalties)} values."
+                        )
+                    given[pos : pos + len(t.penalties)] = values
+                pos += len(t.penalties)
+        elif self.sp is not None:
+            values = list(np.atleast_1d(np.asarray(self.sp, dtype=float)))
+            if len(values) != n_penalties:
+                raise ValueError(
+                    f"sp must have one value per penalty ({n_penalties}); "
+                    f"got {len(values)}."
+                )
+            given = values
+        pos = 0
+        for t in terms:
+            for j in range(len(t.penalties)):
+                value = given[pos]
+                if t.sp[j] is None and value is not None:
+                    t.sp[j] = float(value)
+                pos += 1
+        if any(v is not None and v < 0 for t in terms for v in t.sp):
+            raise ValueError("Smoothing parameters must be non-negative.")
+        if self.smoothing == "fixed":
+            missing = [t.label for t in terms if any(v is None for v in t.sp)]
+            if missing:
+                raise ValueError(
+                    "smoothing='fixed' needs smoothing parameters (sp) for all "
+                    f"smooth terms; missing for {missing}."
+                )
+
+    def _monotonic_constraints(self, terms, n_features, dtype):
+        if self.monotonic_constraints is None:
+            return None, None
+        smooth_by_variable: dict[str, list[SmoothTerm]] = {}
+        for t in terms:
+            if t.bs == "te":
+                continue
+            for v in t.variables[:1]:
+                smooth_by_variable.setdefault(v, []).append(t)
+        smooth_exprs = {t.expression for t in terms}
+
+        rows = []
+        parametric = {}
+        for var, direction in self.monotonic_constraints.items():
+            sign = 1.0 if direction == "increasing" else -1.0
+            in_smooth = False
+            for t in smooth_by_variable.get(var, []):
+                in_smooth = True
+                if t.bs != "ps":
+                    raise ValueError(
+                        f"Monotonic constraints are only supported for bs='ps' "
+                        f"smooths; {t.label} uses bs={t.bs!r}."
+                    )
+                Z = t.raw_to_absorbed
+                k_raw = Z.shape[0] if Z is not None else len(t.columns)
+                diff = np.diff(np.eye(k_raw), axis=0)  # rows: b[i+1] - b[i]
+                block = -sign * diff if Z is None else -sign * diff @ Z
+                full = np.zeros((block.shape[0], n_features))
+                full[:, t.columns] = block
+                rows.append(full)
+            if not in_smooth:
+                parametric[var] = direction
+        if parametric:
+            factor_constraints, dropped_first = (
+                _resolve_monotonic_constraints_from_model_spec(
+                    self.X_model_spec_, parametric
+                )
+            )
+            factor_constraints = {
+                f: d for f, d in factor_constraints.items() if f not in smooth_exprs
+            }
+            if factor_constraints:
+                A, _ = _build_monotonic_constraints(
+                    self.feature_names_,
+                    factor_constraints,
+                    separator=self.interaction_separator,
+                    dropped_first=dropped_first,
+                )
+                rows.append(A)
+        A_ineq = np.vstack(rows)
+        b_ineq = np.zeros(A_ineq.shape[0])
+        return check_inequality_constraints(
+            A_ineq, b_ineq, n_features=n_features, dtype=dtype
+        )
+
+    # Inference
+
+    def covariance_matrix(
+        self,
+        X=None,
+        y=None,
+        sample_weight=None,
+        offset=None,
+        *,
+        mu=None,
+        dispersion=None,
+        robust=None,
+        clusters: Optional[np.ndarray] = None,
+        expected_information=None,
+        store_covariance_matrix=False,
+        skip_checks=False,
+        context: Optional[Union[int, Mapping[str, Any]]] = None,
+        kind: str = "bayesian",
+    ):
+        """Covariance matrix of the coefficients (intercept first).
+
+        By default this is the Bayesian posterior covariance
+        $V_p = \\phi (F + S)^{-1}$, with $F$ the Fisher information without
+        the dispersion and $S$ the total penalty (mgcv's `Vp`). With
+        `kind="frequentist"`, it is $\\phi (F + S)^{-1} F (F + S)^{-1}$
+        (mgcv's `Ve`). With `robust=True` or `clusters`, it is a sandwich
+        estimate with $(F + S)^{-1}$ as the bread, which needs `X` and `y`.
+
+        Parameters
+        ----------
+        X, y, sample_weight, offset
+            Training data. Only needed for robust or clustered estimates.
+        robust : bool, optional
+            Defaults to the `robust` attribute (False).
+        clusters : array-like, optional
+            Cluster membership for clustered standard errors.
+        kind : {"bayesian", "frequentist"}
+            Type of non-robust covariance matrix.
+        """
+        if not hasattr(self, "_penalty_matrix"):
+            raise ValueError("The model must be fitted first.")
+        _robust = self.robust if robust is None else robust
+        if not _robust and clusters is None:
+            if kind == "bayesian":
+                return self.covariance_matrix_
+            if kind == "frequentist":
+                return self._Ve
+            raise ValueError(f"kind must be 'bayesian' or 'frequentist'; got {kind!r}.")
+        if X is None:
+            raise ValueError("Robust covariance matrices need X (and y).")
+        if hasattr(self, "y_model_spec_") and y is None:
+            y = self.y_model_spec_.get_model_matrix(X).toarray().ravel()
+        context_ = capture_context(context)
+        Xm = self._convert_from_df(X, context=context_)
+        y = np.asarray(y, dtype=np.float64)
+        w = np.ones_like(y) if sample_weight is None else np.asarray(sample_weight)
+        mu = self.predict(X, offset=offset, context=context_) if mu is None else mu
+        phi = self.scale_ if dispersion is None else dispersion
+        gradient = self._family_instance._score_matrix(
+            self._link_instance, Xm, y, mu, w, phi, self.fit_intercept
+        )
+        H_inv = linalg.inv((self._fisher + self._penalty_matrix) / phi)
+        n = len(y)
+        if clusters is not None:
+            from ._glm import _group_sum
+
+            n_groups = len(np.unique(clusters))
+            grouped = _group_sum(clusters, gradient)
+            meat = np.asarray(grouped.T @ grouped)
+            correction = (n_groups / (n_groups - 1)) * (n - 1) / (n - self.edf_total_)
+        else:
+            meat = np.asarray(gradient.sandwich(np.ones(n)))
+            correction = n / (n - self.edf_total_)
+        return H_inv @ meat @ H_inv * correction
+
+    def partial_effect(
+        self,
+        X,
+        term: str,
+        *,
+        include_intercept: bool = False,
+        context: Optional[Union[int, Mapping[str, Any]]] = None,
+    ) -> pd.DataFrame:
+        """Contribution of one smooth term to the linear predictor.
+
+        Parameters
+        ----------
+        X : DataFrame
+            Data at which to evaluate the term.
+        term : str
+            The term's label (`"s(x1)"`, `"s(x1):g2a"`, `"te(x1,x2)"`) or its
+            formula expression. For a factor `by` smooth given by its
+            expression, the contributions of all levels are added.
+        include_intercept : bool
+            Include the uncertainty of the intercept in the standard errors
+            (mgcv's `seWithMean`). The returned fit never includes the
+            intercept.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Columns `fit` and `se`.
+        """
+        selected = [t for t in self.smooth_terms_ if term in (t.label, t.expression)]
+        if not selected:
+            labels = [t.label for t in self.smooth_terms_]
+            raise ValueError(f"Unknown smooth term {term!r}; available: {labels}.")
+        columns = np.concatenate([t.columns for t in selected])
+        Xm = self._convert_from_df(X, context=capture_context(context))
+        offset = int(self.fit_intercept)
+        Vp = np.asarray(self.covariance_matrix_)
+        Xt = np.asarray(Xm.toarray())[:, columns]
+        V = Vp[np.ix_(columns + offset, columns + offset)]
+        fit = Xt @ self.coef_[columns]
+        if include_intercept and self.fit_intercept:
+            Xt = np.column_stack([np.ones(len(Xt)), Xt])
+            idx = np.concatenate([[0], columns + 1])
+            V = Vp[np.ix_(idx, idx)]
+        se = np.sqrt(np.einsum("ij,jk,ik->i", Xt, V, Xt))
+        index = X.index if isinstance(X, pd.DataFrame) else None
+        return pd.DataFrame({"fit": fit, "se": se}, index=index)
+
+    def smooth_table(self) -> pd.DataFrame:
+        """Smoothing parameters and effective degrees of freedom per smooth."""
+        rows = []
+        for t in self.smooth_terms_:
+            rows.append(
+                {
+                    "term": t.label,
+                    "edf": t.edf,
+                    "n_coef": len(t.columns),
+                    "sp": t.sp if len(t.sp) > 1 else t.sp[0],
+                }
+            )
+        return pd.DataFrame(rows).set_index("term")
+
+    def _compute_information_criteria(self, X, y, sample_weight=None, context=None):
+        if not hasattr(self.family_instance, "log_likelihood"):
+            raise NotImplementedError(
+                "The family does not define a log likelihood, so information "
+                "criteria cannot be computed."
+            )
+        nobs = X.shape[0]
+        if nobs != self._num_obs:
+            raise ValueError(
+                "The same dataset that was used for training should also be used for "
+                "the computation of information criteria."
+            )
+        mu = self.predict(X, context=context)
+        ll = self.family_instance.log_likelihood(
+            y, mu, sample_weight=sample_weight, dispersion=self.scale_
+        )
+        k = self.edf_total_ + (0 if _has_known_dispersion(self._family_instance) else 1)
+        aic = -2 * ll + 2 * k
+        bic = -2 * ll + np.log(nobs) * k
+        aicc = aic + 2 * k * (k + 1) / (nobs - k - 1) if nobs > k + 1 else None
+        self._info_criteria = {"aic": aic, "aicc": aicc, "bic": bic}
+        return True
+
+    def _get_info_criteria(self, crit, X, y, sample_weight=None, context=None):
+        context_ = capture_context(context)
+        if hasattr(self, "y_model_spec_") and y is None:
+            y = self.y_model_spec_.get_model_matrix(X).toarray().ravel()
+        if not hasattr(self, "_info_criteria"):
+            self._compute_information_criteria(X, y, sample_weight, context=context_)
+        return self._info_criteria[crit]
+
+
+class _GamProblem:
+    """Penalized IRLS fits nested in smoothing parameter estimation.
+
+    Smoothing parameters are on mgcv's scale: for fixed smoothing parameters,
+    the coefficients minimize `D(b) + b' S b` with `S = sum_j sp_j S_j`
+    (plus the ridge on parametric columns). The coefficients do not depend
+    on the dispersion, which is profiled out of the REML criterion.
+    """
+
+    def __init__(
+        self,
+        model: GeneralizedAdditiveRegressor,
+        X,
+        X_std,
+        y,
+        weights,
+        weights_sum,
+        offset,
+        terms: list[SmoothTerm],
+        inv_col_stds,
+        lower_bounds,
+        upper_bounds,
+        A_ineq,
+        b_ineq,
+    ):
+        self.model = model
+        self.X = X
+        self.X_std = X_std
+        self.y = y
+        self.weights = weights
+        self.weights_sum = weights_sum
+        self.offset = offset
+        self.terms = terms
+        self.inv_col_stds = inv_col_stds
+        self.lower_bounds = lower_bounds
+        self.upper_bounds = upper_bounds
+        self.A_ineq = A_ineq
+        self.b_ineq = b_ineq
+        self.family = model._family_instance
+        self.link = model._link_instance
+        self.fit_intercept = model.fit_intercept
+        self.n_features = X.shape[1]
+        self.offset_idx = int(self.fit_intercept)
+        self.p = self.n_features + self.offset_idx
+        self.n = len(y)
+
+        # Flat list of penalties: (term index, penalty matrix)
+        self.penalties = [(i, S) for i, t in enumerate(terms) for S in t.penalties]
+        self.term_penalties = [
+            [j for j, (ti, _) in enumerate(self.penalties) if ti == i]
+            for i in range(len(terms))
+        ]
+        self.fixed_values = np.array(
+            [
+                t.sp[j] if t.sp[j] is not None else np.nan
+                for t in terms
+                for j in range(len(t.penalties))
+            ],
+            dtype=float,
+        )
+        self.fixed = ~np.isnan(self.fixed_values)
+
+        smooth_cols = (
+            np.concatenate([t.columns for t in terms]) if terms else np.array([], int)
+        )
+        parametric = np.ones(self.n_features, dtype=bool)
+        parametric[smooth_cols] = False
+        # Ridge on parametric columns, on mgcv's scale.
+        self.ridge = np.zeros(self.n_features)
+        self.ridge[parametric] = model.alpha * weights_sum
+
+        self.known_scale = _has_known_dispersion(self.family)
+        self.gaussian_identity = isinstance(
+            self.family, NormalDistribution
+        ) and isinstance(self.link, IdentityLink)
+        # Canonical links: observed and expected information coincide.
+        self.canonical = (
+            self.gaussian_identity
+            or (
+                isinstance(self.family, PoissonDistribution)
+                and isinstance(self.link, LogLink)
+            )
+            or (
+                isinstance(self.family, TweedieDistribution)
+                and self.family.power == 1
+                and isinstance(self.link, LogLink)
+            )
+            or (
+                isinstance(self.family, BinomialDistribution)
+                and isinstance(self.link, LogitLink)
+            )
+        )
+        self._coef: np.ndarray = np.empty(0)
+        self._cache: dict = {}
+
+    # Penalty assembly
+
+    def total_penalty(self, sp: np.ndarray) -> np.ndarray:
+        """Total penalty on all coefficients (intercept first), mgcv scale."""
+        S = np.zeros((self.p, self.p))
+        idx = np.arange(self.n_features) + self.offset_idx
+        S[idx, idx] += self.ridge
+        for lam, (i, S_j) in zip(sp, self.penalties):
+            cols = self.terms[i].columns + self.offset_idx
+            S[np.ix_(cols, cols)] += lam * S_j
+        return S
+
+    def glum_p2(self, sp: np.ndarray) -> np.ndarray:
+        """`P2` for glum's solver: standardized columns, normalized weights."""
+        S = self.total_penalty(sp)[self.offset_idx :, self.offset_idx :]
+        S = S / self.weights_sum
+        S = (self.inv_col_stds[:, None] * S) * self.inv_col_stds[None, :]
+        return (S + S.T) / 2
+
+    def term_penalty(self, i: int, sp: np.ndarray) -> np.ndarray:
+        return sum(sp[j] * self.penalties[j][1] for j in self.term_penalties[i])
+
+    # Inner fit
+
+    def fit(self, sp: np.ndarray) -> dict:
+        """Fit the coefficients for given smoothing parameters (warm start)."""
+        key = tuple(np.round(np.log(sp), 12))
+        if key in self._cache:
+            return self._cache[key]
+        coef = self.model._solve(
+            X=self.X_std,
+            y=self.y,
+            sample_weight=self.weights / self.weights_sum,
+            P2=self.glum_p2(sp),
+            P1=np.zeros(self.n_features),
+            coef=self._coef.copy(),
+            offset=self.offset,
+            lower_bounds=self.lower_bounds,
+            upper_bounds=self.upper_bounds,
+            A_ineq=self.A_ineq,
+            b_ineq=self.b_ineq,
+        )
+        self._coef = coef
+        state = self.evaluate(coef, sp)
+        self._cache = {key: state}
+        return state
+
+    def unstandardized(self, coef: np.ndarray) -> tuple[float, np.ndarray]:
+        model = self.model
+        if self.fit_intercept:
+            intercept, beta = unstandardize(
+                model.col_means_, model.col_stds_, coef[0], coef[1:]
+            )
+        else:
+            intercept, beta = unstandardize(
+                model.col_means_, model.col_stds_, 0.0, coef
+            )
+        return float(intercept), np.asarray(beta)
+
+    def evaluate(self, coef: np.ndarray, sp: np.ndarray) -> dict:
+        """Quantities at a converged inner fit."""
+        intercept, beta = self.unstandardized(coef)
+        eta = self.X.matvec(beta) + intercept
+        if self.offset is not None:
+            eta = eta + self.offset
+        mu = self.link.inverse(eta)
+        # Fisher weights with prior weights, without the dispersion.
+        W = self.link.inverse_derivative(eta) ** 2 * get_one_over_variance(
+            self.family, self.link, mu, eta, 1.0, self.weights
+        )
+        F = _safe_sandwich_dot(self.X, W, intercept=self.fit_intercept)
+        S = self.total_penalty(sp)
+        b = np.concatenate([[intercept], beta]) if self.fit_intercept else beta
+        H_inv = _sym_inverse(F + S)
+        edf = np.einsum("ij,ji->i", H_inv, F)
+        # The REML criterion, its gradient and the EFS update use the observed
+        # information (the Hessian of the penalized log likelihood), as mgcv.
+        if self.canonical:
+            F_obs, H_obs_inv = F, H_inv
+        else:
+            W_obs = self.observed_weights(eta)
+            F_obs = _safe_sandwich_dot(self.X, W_obs, intercept=self.fit_intercept)
+            H_obs_inv = _sym_inverse(F_obs + S)
+        sign, logdet_H = np.linalg.slogdet(F_obs + S)
+        if sign <= 0:
+            sign, logdet_H = np.linalg.slogdet(F + S)
+            H_obs_inv = H_inv
+        rank_S, logdet_S = self.logdet_penalty(sp)
+        state = {
+            "coef": coef,
+            "intercept": intercept,
+            "beta": beta,
+            "b": b,
+            "eta": eta,
+            "mu": mu,
+            "W": W,
+            "F": F,
+            "S": S,
+            "H_inv": H_inv,
+            "H_obs_inv": H_obs_inv,
+            "edf": edf,
+            "logdet_H": logdet_H if sign > 0 else np.inf,
+            "rank_S": rank_S,
+            "logdet_S": logdet_S,
+            "bSb": float(b @ S @ b),
+            "deviance": float(
+                self.family.deviance(self.y, mu, sample_weight=self.weights)
+            ),
+        }
+        state["phi"] = self.profile_scale(state)
+        state["reml"] = self.reml_score(state, state["phi"])
+        return state
+
+    def logdet_penalty(self, sp: np.ndarray) -> tuple[int, float]:
+        # Penalties of different terms act on disjoint columns, so the
+        # pseudo-determinant is a product over terms (and the ridge).
+        ridge = self.ridge[self.ridge > 0]
+        rank = len(ridge)
+        logdet = float(np.sum(np.log(ridge)))
+        for i, term in enumerate(self.terms):
+            S = self.term_penalty(i, sp)
+            values = np.linalg.eigvalsh((S + S.T) / 2)[::-1][: term.rank]
+            values = values[values > 0]
+            rank += len(values)
+            logdet += float(np.sum(np.log(values)))
+        return rank, logdet
+
+    # REML criterion
+
+    def reml_score(self, state: dict, phi: float) -> float:
+        """Laplace approximate negative log restricted likelihood (mgcv's)."""
+        ll = _log_likelihood(self.family, self.y, state["mu"], self.weights, phi)
+        rank_S = state["rank_S"]
+        return float(
+            -ll
+            + state["bSb"] / (2 * phi)
+            + 0.5 * (state["logdet_H"] - self.p * np.log(phi))
+            - 0.5 * (state["logdet_S"] - rank_S * np.log(phi))
+            - (self.p - rank_S) / 2 * np.log(2 * np.pi)
+        )
+
+    def profile_scale(self, state: dict) -> float:
+        """The dispersion that minimizes the REML criterion given the fit."""
+        if self.known_scale:
+            return 1.0
+        n_free = self.n - (self.p - state["rank_S"])
+        if isinstance(self.family, NormalDistribution):
+            return (state["deviance"] + state["bSb"]) / max(n_free, 1)
+        mu, y, w = state["mu"], self.y, self.weights
+        pearson = np.sum(w * (y - mu) ** 2 / self.family.unit_variance(mu))
+        start = np.log(max(pearson / max(n_free, 1), 1e-300))
+        result = optimize.minimize_scalar(
+            lambda log_phi: self.reml_score(state, np.exp(log_phi)),
+            bracket=(start - 0.5, start + 0.5),
+            tol=1e-10,
+        )
+        return float(np.exp(result.x))
+
+    def reml_gradient(self, state: dict, sp: np.ndarray) -> np.ndarray:
+        """Gradient of the REML criterion with respect to log smoothing parameters.
+
+        The dispersion is profiled out, so by the envelope theorem it is held
+        fixed. The last term accounts for the dependence of the Fisher weights
+        on the coefficients (zero for the Gaussian family with identity link).
+        """
+        phi, b, H_inv = state["phi"], state["b"], state["H_obs_inv"]
+        grad = np.zeros(len(sp))
+        dW = None if self.gaussian_identity else self.weight_derivative(state)
+        leverage = None
+        for i, term in enumerate(self.terms):
+            cols = term.columns + self.offset_idx
+            S_pinv = _penalty_pinv(self.term_penalty(i, sp), term.rank)
+            H_inv_block = H_inv[np.ix_(cols, cols)]
+            for j in self.term_penalties[i]:
+                S_j = self.penalties[j][1]
+                lam = sp[j]
+                g = (
+                    lam * b[cols] @ S_j @ b[cols] / phi
+                    + lam * np.sum(H_inv_block * S_j)
+                    - lam * np.sum(S_pinv * S_j)
+                )
+                if dW is not None:
+                    if leverage is None:
+                        leverage = self.leverage(H_inv)
+                    d_b = -H_inv[:, cols] @ (lam * S_j @ b[cols])
+                    d_eta = self.design_matvec(d_b)
+                    g += np.sum(dW * d_eta * leverage)
+                grad[j] = 0.5 * g
+        return grad
+
+    def observed_weights(self, eta: np.ndarray) -> np.ndarray:
+        # Weights of the observed information: the Fisher weights minus a
+        # term that vanishes for canonical links.
+        mu = self.link.inverse(eta)
+        d1 = self.link.inverse_derivative(eta)
+        d2 = self.link.inverse_derivative2(eta)
+        V = self.family.unit_variance(mu)
+        dV = self.family.unit_variance_derivative(mu)
+        return self.weights * (d1**2 / V - (self.y - mu) * (d2 / V - d1**2 * dV / V**2))
+
+    def weight_derivative(self, state: dict) -> np.ndarray:
+        # d W / d eta of the observed weights, by central differences
+        # (elementwise, so this is cheap).
+        eta = state["eta"]
+        h = 1e-5 * np.maximum(1.0, np.abs(eta))
+        if self.canonical:
+
+            def weights(e):
+                return self.link.inverse_derivative(e) ** 2 * get_one_over_variance(
+                    self.family, self.link, self.link.inverse(e), e, 1.0, self.weights
+                )
+        else:
+            weights = self.observed_weights
+        return (weights(eta + h) - weights(eta - h)) / (2 * h)
+
+    def design_matvec(self, v: np.ndarray) -> np.ndarray:
+        if self.fit_intercept:
+            return self.X.matvec(v[1:]) + v[0]
+        return self.X.matvec(v)
+
+    def leverage(self, H_inv: np.ndarray) -> np.ndarray:
+        # diag(X H^{-1} X') with the intercept column, row by row.
+        if self.fit_intercept:
+            XH = np.column_stack(
+                [self.design_matvec(H_inv[:, k]) for k in range(self.p)]
+            )
+            Xd = np.asarray(self.X.toarray())
+            return XH[:, 0] + np.einsum("ij,ij->i", XH[:, 1:], Xd)
+        XH = np.column_stack([self.design_matvec(H_inv[:, k]) for k in range(self.p)])
+        return np.einsum("ij,ij->i", XH, np.asarray(self.X.toarray()))
+
+    # Extended Fellner-Schall
+
+    def efs_step(self, state: dict, sp: np.ndarray) -> np.ndarray:
+        """Proposed change of the log smoothing parameters."""
+        H_inv, b, phi = state["H_obs_inv"], state["b"], state["phi"]
+        step = np.zeros(len(sp))
+        for i, term in enumerate(self.terms):
+            cols = term.columns + self.offset_idx
+            H_inv_block = H_inv[np.ix_(cols, cols)]
+            S_pinv = _penalty_pinv(self.term_penalty(i, sp), term.rank)
+            for j in self.term_penalties[i]:
+                if self.fixed[j]:
+                    continue
+                S_j = self.penalties[j][1]
+                numerator = np.sum(S_pinv * S_j) - np.sum(H_inv_block * S_j)
+                denominator = b[cols] @ S_j @ b[cols] / phi
+                if numerator > 0 and denominator > 0:
+                    step[j] = np.log(numerator / denominator)
+                elif numerator > 0:
+                    step[j] = _MAX_LOG_STEP
+                else:
+                    step[j] = -_MAX_LOG_STEP
+        step = np.clip(step, -_MAX_LOG_STEP, _MAX_LOG_STEP)
+        log_sp = np.log(sp)
+        return np.clip(log_sp + step, _LOG_SP_MIN, _LOG_SP_MAX) - log_sp
+
+    def with_fixed(self, sp: np.ndarray) -> np.ndarray:
+        # Keep fixed smoothing parameters exact through log and exp.
+        sp = np.array(sp, dtype=float)
+        sp[self.fixed] = self.fixed_values[self.fixed]
+        return sp
+
+    def initial_sp(self) -> np.ndarray:
+        # mgcv's initial.sp: balance the diagonals of the penalty and of the
+        # Fisher information at the starting values.
+        sp = np.ones(len(self.penalties))
+        state = self.evaluate(self._coef, sp)
+        diag_F = np.diag(state["F"])
+        for j, (i, S_j) in enumerate(self.penalties):
+            d = np.diag(S_j)
+            mask = d > d.max() * 1e-10
+            f = diag_F[self.terms[i].columns + self.offset_idx][mask]
+            sp[j] = max(np.mean(f) / np.mean(d[mask]), 1e-10) if mask.any() else 1.0
+        sp = np.clip(sp, np.exp(_LOG_SP_MIN), np.exp(_LOG_SP_MAX))
+        sp[self.fixed] = self.fixed_values[self.fixed]
+        return sp
+
+    def run_efs(self, sp: np.ndarray, max_iter: int, tol: float) -> tuple:
+        state = self.fit(sp)
+        n_iter = 0
+        converged = False
+        while n_iter < max_iter:
+            n_iter += 1
+            step = self.efs_step(state, sp)
+            for _ in range(10):
+                new_sp = self.with_fixed(np.exp(np.log(sp) + step))
+                new_state = self.fit(new_sp)
+                if new_state["reml"] <= state["reml"] + tol * (abs(state["reml"]) + 1):
+                    break
+                step = step / 2
+            else:
+                converged = True
+                break
+            change = abs(new_state["reml"] - state["reml"])
+            sp, state = new_sp, new_state
+            if self.model.verbose:
+                print(
+                    f"EFS iteration {n_iter}: REML {state['reml']:.8f}, "
+                    f"log sp {np.round(np.log(sp), 3)}"
+                )
+            if np.max(np.abs(step), initial=0) < 1e-3 or change < tol * (
+                abs(state["reml"]) + 1
+            ):
+                converged = True
+                break
+        return sp, state, n_iter, converged
+
+    def run_bfgs(self, sp: np.ndarray, max_iter: int, tol: float) -> tuple:
+        free = ~self.fixed
+        if not free.any():
+            return sp, self.fit(sp), 0, True
+        base = np.log(sp)
+
+        def full(rho_free):
+            rho = base.copy()
+            rho[free] = rho_free
+            return self.with_fixed(np.exp(rho))
+
+        def objective(rho_free):
+            s = full(rho_free)
+            state = self.fit(s)
+            return state["reml"], self.reml_gradient(state, s)[free]
+
+        result = optimize.minimize(
+            objective,
+            base[free],
+            jac=True,
+            method="L-BFGS-B",
+            bounds=[(_LOG_SP_MIN, _LOG_SP_MAX)] * int(free.sum()),
+            options={"maxiter": max_iter, "ftol": tol * 1e-3, "gtol": tol},
+        )
+        sp = full(result.x)
+        return sp, self.fit(sp), int(result.nit), bool(result.success)
+
+    def run(self, coef: np.ndarray) -> dict:
+        model = self.model
+        self._coef = coef
+        estimate = model.smoothing == "reml" and not self.fixed.all()
+        n_outer = 0
+        converged = True
+        if estimate:
+            sp = self.initial_sp()
+            sp, state, n_efs, converged = self.run_efs(
+                sp, model.max_outer_iter, model.outer_tol
+            )
+            n_outer += n_efs
+            if model.optimizer == "bfgs":
+                sp, state, n_bfgs, converged = self.run_bfgs(
+                    sp, model.max_outer_iter, model.outer_tol
+                )
+                n_outer += n_bfgs
+        else:
+            sp = self.fixed_values
+            state = self.fit(sp)
+
+        # mgcv reports (and uses in Vp) Fletcher's scale estimate, also when
+        # the smoothing parameters are estimated with the REML-profiled scale.
+        phi = self.fixed_scale(state)
+        H_inv, F = state["H_inv"], state["F"]
+        terms = []
+        pos = 0
+        for t in self.terms:
+            t = copy.copy(t)
+            n_pen = len(t.penalties)
+            t.sp = [float(v) for v in sp[pos : pos + n_pen]]
+            t.edf = float(np.sum(state["edf"][t.columns + self.offset_idx]))
+            pos += n_pen
+            terms.append(t)
+        return {
+            "intercept": state["intercept"] if self.fit_intercept else 0.0,
+            "coef": state["beta"],
+            "sp": np.asarray(sp, dtype=float),
+            "scale": phi,
+            "edf": state["edf"],
+            "reml": state["reml"],
+            "n_outer_iter": n_outer,
+            "converged": converged,
+            "Vp": phi * H_inv,
+            "Ve": phi * H_inv @ F @ H_inv,
+            "S": state["S"],
+            "F": F,
+            "terms": terms,
+        }
+
+    def fixed_scale(self, state: dict) -> float:
+        """Reported scale estimate (mgcv's default)."""
+        if self.known_scale:
+            return 1.0
+        mu, y, w = state["mu"], self.y, self.weights
+        variance = self.family.unit_variance(mu)
+        dof = self.n - np.sum(state["edf"])
+        pearson = np.sum(w * (y - mu) ** 2 / variance) / dof
+        # Fletcher (2012); for the Gaussian family this is RSS / (n - edf).
+        s_bar = np.mean(self.family.unit_variance_derivative(mu) * (y - mu) / variance)
+        return float(pearson / (1 + s_bar))
+
+
+# Linear algebra helpers
+
+
+def _sym_inverse(H: np.ndarray) -> np.ndarray:
+    H = (H + H.T) / 2
+    try:
+        c, low = linalg.cho_factor(H)
+        return linalg.cho_solve((c, low), np.eye(H.shape[0]))
+    except linalg.LinAlgError:
+        return linalg.pinvh(H)
+
+
+def _penalty_pinv(S: np.ndarray, rank: int) -> np.ndarray:
+    values, vectors = np.linalg.eigh((S + S.T) / 2)
+    values, vectors = values[::-1][:rank], vectors[:, ::-1][:, :rank]
+    values = np.maximum(values, values.max() * 1e-14 if len(values) else 0)
+    return (vectors / values) @ vectors.T
+
+
+def _log_likelihood(family, y, mu, weights, phi) -> float:
+    # Log likelihood with prior weights as precision weights (variance
+    # phi * V(mu) / w), as in mgcv.
+    if isinstance(family, NormalDistribution):
+        return float(
+            np.sum(-0.5 * np.log(2 * np.pi * phi / weights))
+            - np.sum(weights * (y - mu) ** 2) / (2 * phi)
+        )
+    if isinstance(family, GammaDistribution):
+        nu = weights / phi
+        return float(
+            np.sum(
+                nu * np.log(nu * y / mu) - nu * y / mu - np.log(y) - special.gammaln(nu)
+            )
+        )
+    if isinstance(family, InverseGaussianDistribution):
+        return float(
+            np.sum(
+                -0.5 * np.log(2 * np.pi * phi * y**3 / weights)
+                - weights * (y - mu) ** 2 / (2 * phi * mu**2 * y)
+            )
+        )
+    if isinstance(family, PoissonDistribution) or (
+        isinstance(family, TweedieDistribution) and family.power == 1
+    ):
+        return float(np.sum(weights * (y * np.log(mu) - mu) - special.gammaln(y + 1)))
+    if isinstance(family, BinomialDistribution):
+        mu = np.clip(mu, 1e-300, 1 - 1e-16)
+        return float(np.sum(weights * (y * np.log(mu) + (1 - y) * np.log1p(-mu))))
+    if np.allclose(weights, weights[0]):
+        return float(
+            family.log_likelihood(
+                y, mu, sample_weight=None, dispersion=phi / weights[0]
+            )
+        )
+    return float(family.log_likelihood(y, mu, sample_weight=weights, dispersion=phi))
+
+
+__all__ = ["GeneralizedAdditiveRegressor"]

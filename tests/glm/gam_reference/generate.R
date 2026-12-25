@@ -175,6 +175,8 @@ fit_summary <- function(b, store_model_matrix, full_cov) {
     sp = vec(unname(b$full.sp)),
     sp_names = vec(names(b$full.sp)),
     scale = b$sig2,
+    # The scale that maximizes the REML criterion (only for REML fits).
+    reml_scale = if (!is.null(b$reml.scale)) b$reml.scale else NULL,
     scale_estimated = isTRUE(b$scale.estimated),
     deviance = b$deviance,
     null_deviance = b$null.deviance,

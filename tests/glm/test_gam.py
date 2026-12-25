@@ -1,0 +1,416 @@
+import copy
+import gzip
+import json
+import pickle
+from functools import cache
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.base import clone
+
+from glum import GeneralizedAdditiveRegressor, TweedieDistribution
+
+REFERENCE_DIR = Path(__file__).parent / "gam_reference"
+
+# The mgcv reference cases, written in glum's formula syntax:
+# (formula, family, link, weight column, use log(exposure) as offset)
+CASES = {
+    "fit_gaussian": (
+        "y_gaussian ~ s(x1) + s(x2, bs='cr') + s(x3)",
+        "normal",
+        "identity",
+        "w",
+        False,
+    ),
+    "fit_poisson": (
+        "y_poisson ~ s(x1) + s(x2, bs='cr') + s(x3)",
+        "poisson",
+        "log",
+        None,
+        True,
+    ),
+    "fit_binomial": (
+        "y_binomial ~ s(x1) + s(xc, bs='cc')",
+        "binomial",
+        "logit",
+        None,
+        False,
+    ),
+    "fit_gamma": ("y_gamma ~ s(x1) + s(x2, bs='cr')", "gamma", "log", "w", False),
+    "fit_tweedie": (
+        "y_tweedie ~ s(x1) + s(x2, bs='cr')",
+        TweedieDistribution(1.5),
+        "log",
+        None,
+        False,
+    ),
+    "fit_re_gaussian": (
+        "y_re ~ s(x1) + s(g, bs='re')",
+        "normal",
+        "identity",
+        None,
+        False,
+    ),
+    "fit_re_poisson": (
+        "y_re_poisson ~ s(x1) + s(g, bs='re')",
+        "poisson",
+        "log",
+        None,
+        False,
+    ),
+    "fit_by_gaussian": (
+        "y_by ~ g2 + s(x1, by=g2)",
+        "normal",
+        "identity",
+        None,
+        False,
+    ),
+    "fit_te_gaussian": (
+        "y_te ~ te(x1, x2, bs='ps', k=6)",
+        "normal",
+        "identity",
+        None,
+        False,
+    ),
+    "fit_select_gaussian": (
+        "y_gaussian ~ s(x1, select=True) + s(x2, bs='cr', select=True)"
+        " + s(x3, select=True)",
+        "normal",
+        "identity",
+        "w",
+        False,
+    ),
+}
+
+
+@cache
+def _load(name: str) -> dict:
+    with gzip.open(REFERENCE_DIR / f"{name}.json.gz", "rt") as f:
+        return json.load(f)
+
+
+def _categorize(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["g"] = pd.Categorical(df["g"], categories=[f"g{i}" for i in range(1, 9)])
+    df["g2"] = pd.Categorical(df["g2"], categories=["a", "b", "c"])
+    return df
+
+
+@cache
+def _data() -> pd.DataFrame:
+    return _categorize(pd.read_csv(REFERENCE_DIR / "data.csv"))
+
+
+@cache
+def _newdata() -> pd.DataFrame:
+    return _categorize(pd.read_csv(REFERENCE_DIR / "newdata.csv"))
+
+
+def _fit(case: str, **kwargs) -> GeneralizedAdditiveRegressor:
+    formula, family, link, weight, offset = CASES[case]
+    data = _data()
+    model = GeneralizedAdditiveRegressor(
+        formula=formula, family=family, link=link, **kwargs
+    )
+    model.fit(
+        data,
+        sample_weight=None if weight is None else data[weight].to_numpy(),
+        offset=np.log(data["exposure"].to_numpy()) if offset else None,
+    )
+    return model
+
+
+def _offset(case: str, df: pd.DataFrame):
+    return np.log(df["exposure"].to_numpy()) if CASES[case][4] else None
+
+
+def _all_coef(model) -> np.ndarray:
+    return np.concatenate([[model.intercept_], model.coef_])
+
+
+def _smooth_edf(model) -> np.ndarray:
+    return np.array([t.edf for t in model.smooth_terms_])
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_fixed_sp_matches_mgcv(case):
+    ref = _load(case)
+    fit = ref["fits"]["fixed"]
+    model = _fit(case, smoothing="fixed", sp=ref["fixed_sp"])
+
+    np.testing.assert_allclose(model.sp_, fit["sp"])
+    b_ref = np.asarray(fit["coefficients"])
+    np.testing.assert_allclose(
+        _all_coef(model), b_ref, rtol=1e-8, atol=1e-9 * np.abs(b_ref).max()
+    )
+    np.testing.assert_allclose(
+        model.linear_predictor(_data(), offset=_offset(case, _data())),
+        fit["linear_predictors"],
+        rtol=1e-8,
+        atol=1e-9,
+    )
+    np.testing.assert_allclose(model.edf_, fit["edf"], atol=1e-7)
+    np.testing.assert_allclose(model.edf_total_, fit["edf_total"], rtol=1e-8)
+    np.testing.assert_allclose(_smooth_edf(model), fit["smooth_edf"], rtol=1e-7)
+    np.testing.assert_allclose(model.scale_, fit["scale"], rtol=1e-8)
+    Vp = np.asarray(fit["Vp"])
+    np.testing.assert_allclose(
+        model.covariance_matrix_, Vp, atol=1e-7 * np.abs(Vp).max()
+    )
+    Ve = np.asarray(fit["Ve"])
+    np.testing.assert_allclose(
+        model.covariance_matrix(kind="frequentist"), Ve, atol=1e-7 * np.abs(Ve).max()
+    )
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_reml_criterion_matches_mgcv(case):
+    # At mgcv's REML smoothing parameters, the criterion (with the dispersion
+    # profiled out) and the reported scale must agree with mgcv.
+    fit = _load(case)["fits"]["reml_newton"]
+    model = _fit(case, smoothing="fixed", sp=fit["sp"])
+    np.testing.assert_allclose(model.reml_score_, fit["criterion"], rtol=1e-7)
+    np.testing.assert_allclose(model.scale_, fit["scale"], rtol=1e-6)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_reml_estimation_matches_mgcv(case):
+    fit = _load(case)["fits"]["reml_newton"]
+    model = _fit(case)
+    assert model.converged_
+    # The criterion is flat in the smoothing parameters of smooths that are
+    # nearly in their null space, so compare the optimum rather than the
+    # smoothing parameters.
+    assert model.reml_score_ <= fit["criterion"] + 2e-3
+    np.testing.assert_allclose(model.reml_score_, fit["criterion"], atol=2e-3)
+    np.testing.assert_allclose(_smooth_edf(model), fit["smooth_edf"], atol=1e-2)
+    np.testing.assert_allclose(
+        model.linear_predictor(_data(), offset=_offset(case, _data())),
+        fit["linear_predictors"],
+        atol=1e-3,
+    )
+    np.testing.assert_allclose(model.scale_, fit["scale"], rtol=1e-3)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_efs_estimation_matches_mgcv(case):
+    fits = _load(case)["fits"]
+    model = _fit(case, optimizer="efs")
+    # EFS stops near, but not exactly at, the REML optimum (mgcv's EFS too,
+    # and it often stops earlier). For families other than the Gaussian, it
+    # also ignores the dependence of the IRLS weights on the smoothing
+    # parameters.
+    assert model.reml_score_ <= fits["reml_efs"]["criterion"] + 1e-3
+    np.testing.assert_allclose(
+        model.edf_total_,
+        fits["reml_newton"]["edf_total"],
+        rtol=1e-2 if "gaussian" in case else 5e-2,
+    )
+
+
+def test_reml_sp_close_to_mgcv_for_well_determined_terms():
+    # Smoothing parameters of clearly nonlinear smooths are well determined.
+    for case in ["fit_binomial", "fit_gamma", "fit_re_gaussian", "fit_te_gaussian"]:
+        fit = _load(case)["fits"]["reml_newton"]
+        model = _fit(case)
+        np.testing.assert_allclose(np.log(model.sp_), np.log(fit["sp"]), atol=1e-3)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_partial_effects_and_prediction_on_new_data(case):
+    ref = _load(case)
+    fit = ref["fits"]["fixed"]
+    model = _fit(case, smoothing="fixed", sp=ref["fixed_sp"])
+    newdata = _newdata()
+
+    np.testing.assert_allclose(
+        model.linear_predictor(newdata, offset=_offset(case, newdata)),
+        fit["newdata_link"]["fit"],
+        rtol=1e-8,
+        atol=1e-9,
+    )
+    X = np.column_stack([np.ones(len(newdata)), model._convert_from_df(newdata).A])
+    se = np.sqrt(np.einsum("ij,jk,ik->i", X, model.covariance_matrix_, X))
+    np.testing.assert_allclose(se, fit["newdata_link"]["se"], rtol=1e-6)
+    terms = fit["newdata_terms"]
+    labels = {t.label for t in model.smooth_terms_}
+    checked = 0
+    for j, column in enumerate(terms["columns"]):
+        if column not in labels:
+            continue
+        effect = model.partial_effect(newdata, column)
+        expected_fit = np.asarray(terms["fit"])[:, j]
+        expected_se = np.asarray(terms["se"])[:, j]
+        np.testing.assert_allclose(effect["fit"], expected_fit, atol=1e-9)
+        np.testing.assert_allclose(effect["se"], expected_se, rtol=1e-6, atol=1e-9)
+        checked += 1
+    assert checked == len(model.smooth_terms_)
+
+
+def test_random_effect_variance_components():
+    # With an identity penalty, the random effect standard deviation is
+    # sqrt(scale / sp), as in mgcv's gam.vcomp.
+    vcomp = _load("vcomp_re")["vcomp"]["gaussian"]
+    fit = _load("fit_re_gaussian")["fits"]["reml_newton"]
+    model = _fit("fit_re_gaussian")
+    re_term = model.smooth_terms_[1]
+    assert re_term.label == "s(g)"
+    np.testing.assert_allclose(re_term.sp[0], vcomp["sp"][1], rtol=1e-3)
+    sd = np.sqrt(fit["reml_scale"] / re_term.sp[0])
+    np.testing.assert_allclose(sd, vcomp["std_dev"][1], rtol=1e-3)
+    np.testing.assert_allclose(np.sqrt(fit["reml_scale"]), vcomp["std_dev"][2])
+
+
+def test_sp_mapping_and_formula_sp():
+    ref = _load("fit_gaussian")
+    sp = dict(zip(["s(x1)", "s(x2)", "s(x3)"], ref["fixed_sp"]))
+    by_mapping = _fit("fit_gaussian", smoothing="fixed", sp=sp)
+    by_list = _fit("fit_gaussian", smoothing="fixed", sp=ref["fixed_sp"])
+    np.testing.assert_allclose(by_mapping.coef_, by_list.coef_)
+
+    # A smoothing parameter given in the formula is held fixed during REML.
+    data = _data()
+    model = GeneralizedAdditiveRegressor(
+        formula="y_gaussian ~ s(x1, sp=3) + s(x2, bs='cr')"
+    ).fit(data)
+    assert model.smooth_terms_[0].sp == [3.0]
+    assert model.smooth_terms_[1].sp[0] != 3.0
+
+    # A partial mapping fixes some smoothing parameters and estimates others.
+    model = GeneralizedAdditiveRegressor(
+        formula="y_gaussian ~ s(x1) + s(x2, bs='cr')", sp={"s(x2)": 5.0}
+    ).fit(data)
+    assert model.smooth_terms_[1].sp == [5.0]
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        (dict(formula=None), "requires a formula"),
+        (dict(smoothing="gcv"), "smoothing must be"),
+        (dict(optimizer="newton"), "optimizer must be"),
+        (dict(smoothing="fixed"), "needs smoothing parameters"),
+        (dict(sp=[1.0]), "one value per penalty"),
+        (dict(sp={"s(x9)": 1.0}), "unknown smooth terms"),
+        (dict(sp=[-1.0, 1.0]), "non-negative"),
+        (dict(solver="lbfgs"), "supports the solvers"),
+    ],
+)
+def test_invalid_arguments(kwargs, match):
+    params = dict(formula="y_gaussian ~ s(x1) + s(x2)")
+    params.update(kwargs)
+    with pytest.raises(ValueError, match=match):
+        GeneralizedAdditiveRegressor(**params).fit(_data())
+
+
+def test_pickle_and_clone():
+    model = _fit("fit_by_gaussian")
+    restored = pickle.loads(pickle.dumps(model))
+    np.testing.assert_allclose(restored.predict(_newdata()), model.predict(_newdata()))
+    np.testing.assert_allclose(
+        restored.partial_effect(_newdata(), "s(x1):g2b"),
+        model.partial_effect(_newdata(), "s(x1):g2b"),
+    )
+
+    cloned = clone(model)
+    assert cloned.get_params() == model.get_params()
+    assert not hasattr(cloned, "coef_")
+    assert copy.deepcopy(model).sp_.tolist() == model.sp_.tolist()
+
+
+def test_partial_effect_for_factor_by_expression_sums_levels():
+    model = _fit("fit_by_gaussian")
+    newdata = _newdata()
+    total = model.partial_effect(newdata, "s(x1, by=g2)")["fit"]
+    parts = sum(
+        model.partial_effect(newdata, f"s(x1):g2{level}")["fit"]
+        for level in ["a", "b", "c"]
+    )
+    np.testing.assert_allclose(total, parts)
+    with pytest.raises(ValueError, match="Unknown smooth term"):
+        model.partial_effect(newdata, "s(x7)")
+
+
+def test_partial_effect_with_intercept_uncertainty():
+    model = _fit("fit_gaussian")
+    plain = model.partial_effect(_newdata(), "s(x1)")
+    with_mean = model.partial_effect(_newdata(), "s(x1)", include_intercept=True)
+    np.testing.assert_allclose(plain["fit"], with_mean["fit"])
+    assert np.all(with_mean["se"] >= plain["se"] - 1e-12)
+
+
+def test_monotonic_smooth():
+    rng = np.random.default_rng(0)
+    n = 300
+    x = rng.uniform(0, 1, n)
+    z = rng.uniform(0, 1, n)
+    # Increasing in x with a dip that an unconstrained fit would follow.
+    y = 2 * x + 0.4 * np.sin(12 * x) + np.sin(2 * np.pi * z) + rng.normal(0, 0.3, n)
+    df = pd.DataFrame({"x": x, "z": z, "y": y})
+    grid = pd.DataFrame({"x": np.linspace(0, 1, 101), "z": 0.5})
+
+    free = GeneralizedAdditiveRegressor(formula="y ~ s(x, k=20) + s(z)").fit(df)
+    assert np.any(np.diff(free.partial_effect(grid, "s(x)")["fit"]) < -1e-6)
+
+    constrained = GeneralizedAdditiveRegressor(
+        formula="y ~ s(x, k=20) + s(z)", monotonic_constraints={"x": "increasing"}
+    ).fit(df)
+    assert np.all(np.diff(constrained.partial_effect(grid, "s(x)")["fit"]) >= -1e-8)
+
+    with pytest.raises(ValueError, match="only supported for bs='ps'"):
+        GeneralizedAdditiveRegressor(
+            formula="y ~ s(x, bs='cr') + s(z)",
+            monotonic_constraints={"x": "increasing"},
+        ).fit(df)
+
+
+def test_robust_covariance():
+    model = _fit("fit_poisson", smoothing="fixed", sp=_load("fit_poisson")["fixed_sp"])
+    data = _data()
+    offset = _offset("fit_poisson", data)
+    robust = model.covariance_matrix(data, robust=True, offset=offset)
+    assert robust.shape == model.covariance_matrix_.shape
+    np.testing.assert_allclose(robust, robust.T, atol=1e-12)
+    assert np.all(np.linalg.eigvalsh(robust) > -1e-12)
+    clustered = model.covariance_matrix(
+        data, clusters=data["g"].cat.codes.to_numpy(), offset=offset
+    )
+    assert clustered.shape == robust.shape
+    with pytest.raises(ValueError, match="need X"):
+        model.covariance_matrix(robust=True)
+
+
+def test_information_criteria_use_edf():
+    model = _fit("fit_re_gaussian")
+    data = _data()
+    y = data["y_re"].to_numpy()
+    mu = model.predict(data)
+    k = model.edf_total_ + 1
+    ll = model.family_instance.log_likelihood(y, mu, dispersion=model.scale_)
+    np.testing.assert_allclose(model.aic(data, None), -2 * ll + 2 * k)
+    np.testing.assert_allclose(model.bic(data, None), -2 * ll + np.log(len(y)) * k)
+
+
+def test_ridge_on_parametric_terms():
+    data = _data()
+    formula = "y_by ~ g2 + s(x1)"
+    free = GeneralizedAdditiveRegressor(formula=formula).fit(data)
+    ridge = GeneralizedAdditiveRegressor(formula=formula, alpha=10.0).fit(data)
+    parametric = [i for i, n in enumerate(free.feature_names_) if n.startswith("g2")]
+    assert np.all(np.abs(ridge.coef_[parametric]) < np.abs(free.coef_[parametric]))
+
+
+def test_smooth_table():
+    model = _fit("fit_te_gaussian")
+    table = model.smooth_table()
+    assert list(table.index) == ["te(x1,x2)"]
+    np.testing.assert_allclose(table["edf"].iloc[0], model.edf_total_ - 1)
+    assert table["n_coef"].iloc[0] == 35
+
+
+def test_no_smooth_terms_warns():
+    with pytest.warns(UserWarning, match="no smooth terms"):
+        model = GeneralizedAdditiveRegressor(formula="y_gaussian ~ x1").fit(_data())
+    assert model.smooth_terms_ == []
