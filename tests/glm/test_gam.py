@@ -11,6 +11,7 @@ import pytest
 from sklearn.base import clone
 
 from glum import GeneralizedAdditiveRegressor, TweedieDistribution
+from glum._gam_inference import chi2_mixture_sf
 
 REFERENCE_DIR = Path(__file__).parent / "gam_reference"
 
@@ -55,6 +56,20 @@ CASES = {
     ),
     "fit_re_poisson": (
         "y_re_poisson ~ s(x1) + s(g, bs='re')",
+        "poisson",
+        "log",
+        None,
+        False,
+    ),
+    "fit_re2_gaussian": (
+        "y_re ~ s(x1) + s(g, bs='re') + s(g2, bs='re')",
+        "normal",
+        "identity",
+        None,
+        False,
+    ),
+    "fit_re2_poisson": (
+        "y_re_poisson ~ s(x1) + s(g, bs='re') + s(g2, bs='re')",
         "poisson",
         "log",
         None,
@@ -414,3 +429,58 @@ def test_no_smooth_terms_warns():
     with pytest.warns(UserWarning, match="no smooth terms"):
         model = GeneralizedAdditiveRegressor(formula="y_gaussian ~ x1").fit(_data())
     assert model.smooth_terms_ == []
+
+
+@pytest.mark.parametrize("mode", ["fixed", "reml_newton"])
+@pytest.mark.parametrize("case", CASES)
+def test_smooth_table_matches_mgcv(case, mode):
+    # The smooth term tests of summary.gam, at mgcv's smoothing parameters.
+    fit = _load(case)["fits"][mode]
+    model = _fit(case, smoothing="fixed", sp=fit["sp"])
+    table = model.smooth_table()
+    expected = pd.DataFrame(
+        fit["s_table"]["values"],
+        index=fit["s_table"]["rows"],
+        columns=fit["s_table"]["columns"],
+    )
+    assert list(table.index) == list(expected.index)
+    statistic = "F" if "F" in expected.columns else "Chi.sq"
+    assert ("F" if statistic == "F" else "chi2") in table.columns
+    np.testing.assert_allclose(table["edf"], expected["edf"], rtol=1e-6)
+    ref_df = table["ref_df"].to_numpy()
+    expected_ref_df = expected["Ref.df"].to_numpy()
+    if case == "fit_re2_poisson" and mode == "fixed":
+        # s(g2) is collinear with the intercept; whether mgcv counts the
+        # numerically zero direction in the rank depends on rounding. The
+        # statistic and p-value are unaffected.
+        ref_df, expected_ref_df = ref_df[:2], expected_ref_df[:2]
+    np.testing.assert_allclose(ref_df, expected_ref_df, rtol=1e-6)
+    chi2 = table["F" if statistic == "F" else "chi2"] * (
+        table["ref_df"] if statistic == "F" else 1
+    )
+    expected_chi2 = expected[statistic] * (
+        expected["Ref.df"] if statistic == "F" else 1
+    )
+    np.testing.assert_allclose(chi2, expected_chi2, rtol=1e-6)
+    # mgcv computes the probabilities with Davies' method to within 2e-5.
+    np.testing.assert_allclose(table["p_value"], expected["p-value"], atol=3e-5)
+
+
+@pytest.mark.parametrize("q", [0.01, 0.5, 3.0, 12.0, 40.0])
+@pytest.mark.parametrize("k", [1, 2, 5, 12])
+def test_chi2_mixture_matches_closed_forms(k, q):
+    from scipy import stats
+
+    np.testing.assert_allclose(
+        chi2_mixture_sf(q, np.ones(k)), stats.chi2.sf(q, k), atol=1e-7
+    )
+    np.testing.assert_allclose(
+        chi2_mixture_sf(q, np.full(2, 0.7)), stats.chi2.sf(q / 0.7, 2), atol=1e-7
+    )
+    for k0 in [3, 40, 200]:
+        # P(chi2_k / k > q chi2_k0 / k0) is the F distribution.
+        weights = np.concatenate([np.ones(k), [-q * k / k0]])
+        dfs = np.concatenate([np.ones(k), [k0]])
+        np.testing.assert_allclose(
+            chi2_mixture_sf(0.0, weights, dfs), stats.f.sf(q, k, k0), atol=5e-6
+        )

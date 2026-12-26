@@ -28,6 +28,7 @@ from ._formula import (
     _resolve_monotonic_constraints_from_model_spec,
     capture_context,
 )
+from ._gam_inference import random_effect_test, smooth_test
 from ._glm import GeneralizedLinearRegressor
 from ._linalg import _safe_sandwich_dot
 from ._link import IdentityLink, Link, LogitLink, LogLink
@@ -538,6 +539,7 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         store_covariance_matrix=False,
         skip_checks=False,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        penalized: Optional[bool] = None,
         kind: str = "bayesian",
     ):
         """Covariance matrix of the coefficients (intercept first).
@@ -557,9 +559,17 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             Defaults to the `robust` attribute (False).
         clusters : array-like, optional
             Cluster membership for clustered standard errors.
+        penalized : bool, optional
+            Accepted for compatibility with
+            [`GeneralizedLinearRegressor.covariance_matrix`][glum.GeneralizedLinearRegressor.covariance_matrix].
+            The covariance matrix of a GAM always accounts for the penalty.
         kind : {"bayesian", "frequentist"}
             Type of non-robust covariance matrix.
         """
+        if penalized is False:
+            raise ValueError(
+                "The covariance matrix of a GAM always accounts for the penalty."
+            )
         if not hasattr(self, "_penalty_matrix"):
             raise ValueError("The model must be fitted first.")
         _robust = self.robust if robust is None else robust
@@ -644,15 +654,69 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         return pd.DataFrame({"fit": fit, "se": se}, index=index)
 
     def smooth_table(self) -> pd.DataFrame:
-        """Smoothing parameters and effective degrees of freedom per smooth."""
-        rows = []
+        """Summary of the smooth terms, like the smooth table of mgcv's `summary.gam`.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per smooth with columns `edf` (effective degrees of
+            freedom), `ref_df` (reference degrees of freedom of the test),
+            `F` (if the scale is estimated) or `chi2` (if it is known),
+            `p_value`, `sp` (smoothing parameters) and `n_coef`.
+
+        Notes
+        -----
+        The p-values are approximate. Smooths with an unpenalized null space
+        use the test of Wood (2013a). Fully penalized smooths (random effects
+        and smooths with `select=True`) use the test of Wood (2013b). They
+        are computed at the estimated smoothing parameters, ignoring their
+        uncertainty, and tend to be too small when smoothing parameters are
+        selected.
+        """
+        if not hasattr(self, "_penalty_matrix"):
+            raise ValueError("The model must be fitted first.")
+        offset = int(self.fit_intercept)
+        coef = np.concatenate([[self.intercept_], self.coef_]) if offset else self.coef_
+        Vp = np.asarray(self.covariance_matrix_)
+        known_scale = _has_known_dispersion(self._family_instance)
+        residual_df = None if known_scale else self._num_obs - self.edf_total_
+        # mgcv's edf1 = diag(2 F - F F) with F = (X'WX + S)^{-1} X'WX.
+        F = Vp @ self._fisher / self.scale_
+        edf1 = 2 * np.diag(F) - np.einsum("ij,ji->i", F, F)
+        blocks = []
         for t in self.smooth_terms_:
+            cols = t.columns + offset
+            S = sum(lam * S_j for lam, S_j in zip(t.sp, t.penalties))
+            blocks.append((cols, S, t.bs == "re"))
+
+        rows = []
+        for i, t in enumerate(self.smooth_terms_):
+            cols = blocks[i][0]
+            if t.null_space_dim == 0:
+                result = random_effect_test(
+                    i, coef, self._fisher, Vp, self.scale_, blocks, residual_df
+                )
+            else:
+                rank = min(len(cols), float(np.sum(edf1[cols])))
+                result = smooth_test(
+                    coef[cols],
+                    self._fisher[np.ix_(cols, cols)],
+                    Vp[np.ix_(cols, cols)],
+                    rank,
+                    residual_df,
+                )
+            statistic = result.statistic
+            if not known_scale:
+                statistic = statistic / result.ref_df if result.ref_df > 0 else np.nan
             rows.append(
                 {
                     "term": t.label,
                     "edf": t.edf,
-                    "n_coef": len(t.columns),
+                    "ref_df": result.ref_df,
+                    "chi2" if known_scale else "F": statistic,
+                    "p_value": result.p_value,
                     "sp": t.sp if len(t.sp) > 1 else t.sp[0],
+                    "n_coef": len(t.columns),
                 }
             )
         return pd.DataFrame(rows).set_index("term")

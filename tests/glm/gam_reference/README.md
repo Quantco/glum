@@ -23,7 +23,7 @@ The output is deterministic: rerunning produces byte-identical files. The fixtur
   - `reml_newton`: `method = "REML"`, mgcv's default Newton optimizer.
   - `reml_efs`: `method = "REML"`, `optimizer = "efs"` (extended Fellner-Schall).
 
-  Each fit has coefficients, `sp`, `scale`, deviance, the REML or GCV criterion, per-coefficient and per-smooth edf, `Vp`, the linear predictor, the `summary()` smooth table and term-wise predictions with standard errors on `newdata.csv`. `fixed` and `reml_newton` also have `Ve` (and `Vc` for REML). The smooth structure (column ranges, penalties `S`, ranks, knots) does not depend on the smoothing parameters and is stored once per file in `smooths`.
+  Each fit has coefficients, `sp`, `scale`, deviance, the REML or GCV criterion, per-coefficient and per-smooth edf, `Vp`, the linear predictor, the `summary()` smooth table and term-wise predictions with standard errors on `newdata.csv`. `fixed` and `reml_newton` also have `Ve` (and `Vc` for REML). The smooth table comes from `summary.gam`, which uses the R factor of the weighted model matrix (`X'WX`), Wood's (2013a) test for smooths with a null space and `reTest` (Wood 2013b) for fully penalized ones (random effects, cyclic smooths, `select = TRUE`); the `fit_re2_*` cases have two random effects, which exercises the second branch of `reTest`. The smooth structure (column ranges, penalties `S`, ranks, knots) does not depend on the smoothing parameters and is stored once per file in `smooths`.
 - `vcomp_re.json.gz`: `gam.vcomp` variance components for the random-effect models.
 
 | File | Formula | Family |
@@ -34,6 +34,7 @@ The output is deterministic: rerunning produces byte-identical files. The fixtur
 | `fit_gamma` | `s(x1, bs="ps") + s(x2, bs="cr")`, weights `w` | Gamma, log link |
 | `fit_tweedie` | `s(x1, bs="ps") + s(x2, bs="cr")` | Tweedie, p = 1.5, log link |
 | `fit_re_gaussian`, `fit_re_poisson` | `s(x1, bs="ps") + s(g, bs="re")` | Gaussian, Poisson |
+| `fit_re2_gaussian`, `fit_re2_poisson` | `s(x1, bs="ps") + s(g, bs="re") + s(g2, bs="re")` | Gaussian, Poisson |
 | `fit_by_gaussian` | `g2 + s(x1, bs="ps", by=g2)` | Gaussian |
 | `fit_te_gaussian` | `te(x1, x2, bs="ps", k=c(6, 6))` | Gaussian |
 | `fit_select_gaussian` | as `fit_gaussian`, with `select = TRUE` | Gaussian |

@@ -284,6 +284,18 @@ fit_case(
   poisson(), fixed_sp = c(1, 1)
 )
 fit_case(
+  "fit_re2_gaussian",
+  y_re ~ s(x1, bs = "ps") + s(g, bs = "re") + s(g2, bs = "re"),
+  gaussian(), fixed_sp = c(1, 1, 1),
+  notes = "Two random effects (g2 has no effect): covers the second branch of reTest."
+)
+fit_case(
+  "fit_re2_poisson",
+  y_re_poisson ~ s(x1, bs = "ps") + s(g, bs = "re") + s(g2, bs = "re"),
+  poisson(), fixed_sp = c(1, 1, 1),
+  notes = "As fit_re2_gaussian with a known scale."
+)
+fit_case(
   "fit_by_gaussian",
   y_by ~ g2 + s(x1, bs = "ps", by = g2),
   gaussian(), fixed_sp = c(1, 1, 1),
