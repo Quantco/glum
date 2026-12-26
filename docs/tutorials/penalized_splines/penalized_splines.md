@@ -1,18 +1,45 @@
-# Generalized Additive Models and Penalized Splines
+# Generalized Additive Models
 
-A generalized additive model (GAM) replaces some of the linear terms of a GLM with smooth functions of the covariates:
+This tutorial shows how to fit generalized additive models (GAMs) with [`GeneralizedAdditiveRegressor`][glum.GeneralizedAdditiveRegressor]. It explains the few ideas you need to use them, how to read the model's output, and how to plot the estimated effects.
+
+## What is a GAM?
+
+A GLM relates the expected outcome to a linear function of the covariates:
 
 $$
-g(\mathbb{E}[y_i]) = \beta_0 + f_1(x_{i1}) + f_2(x_{i2}) + \dots + \text{parametric terms}.
+g(\mathbb{E}[y_i]) = \beta_0 + \beta_1 x_{i1} + \beta_2 x_{i2} + \dots
 $$
 
-Each smooth $f_j$ is a spline with many coefficients and a penalty on its wiggliness, $\lambda_j \beta_j' S_j \beta_j$. The smoothing parameters $\lambda_j$ trade off fit against smoothness. [`GeneralizedAdditiveRegressor`][glum.GeneralizedAdditiveRegressor] estimates them by restricted maximum likelihood (REML), so that you do not need to tune one penalty per term by cross-validation.
+Each covariate has a single slope, so its effect is a straight line on the scale of the link function $g$. Real effects are often curved: claim frequency falls steeply for young drivers and rises again for older ones. With a GLM, you capture this by transforming the covariate yourself, for example with age bands, polynomials or splines, and you have to decide how many bands or knots to use. Too few miss the shape; too many fit noise.
 
-The bases, penalties, identifiability constraints and smoothing parameter scale follow R's [mgcv](https://cran.r-project.org/package=mgcv). For the same data and model, glum reproduces mgcv's coefficients, smoothing parameters, effective degrees of freedom, covariance matrices and smooth term p-values. The test suite compares them against fixtures generated with mgcv.
+A GAM replaces the linear terms with smooth functions that are learned from the data:
+
+$$
+g(\mathbb{E}[y_i]) = \beta_0 + f_1(x_{i1}) + f_2(x_{i2}) + \dots
+$$
+
+Four ideas make this work.
+
+1. **Basis functions.** Each smooth $f_j$ is a weighted sum of $k$ fixed basis functions, such as B-splines, which are small bumps spread over the range of the covariate. Estimating $f_j$ means estimating its $k$ weights, so a GAM is a GLM with many columns.
+2. **A wiggliness penalty.** With many basis functions, $f_j$ could follow every random fluctuation in the data. The fit therefore minimizes the deviance plus $\lambda_j$ times a measure of how wiggly $f_j$ is. The *smoothing parameter* $\lambda_j$ sets the trade-off: a small $\lambda_j$ allows a wiggly curve, and a very large one forces the simplest curve the penalty allows, a straight line for the default splines.
+3. **Smoothing parameters chosen from the data.** You do not tune $\lambda_j$ yourself. `GeneralizedAdditiveRegressor` estimates one per smooth by *restricted maximum likelihood* (REML). The idea is to treat the penalty as a prior belief that smooth curves are more likely than wiggly ones, and to pick the $\lambda_j$ under which the observed data are most likely. This balances goodness of fit against complexity, and it does so for all smooths at once, which a grid search by cross-validation cannot do once there are more than one or two.
+4. **Effective degrees of freedom.** Because of the penalty, a smooth uses fewer degrees of freedom than it has coefficients. The *effective degrees of freedom* (edf) measure how complex the fitted curve is: an edf of 1 is a straight line, and an edf close to the number of coefficients means the penalty barely constrains the curve.
+
+The model stays additive on the link scale, so you can still look at the effect of each covariate on its own: it is a curve that you can plot, holding the other covariates fixed. Two consequences are worth knowing before you read the output:
+
+- **Each smooth is centered.** A smooth could shift up by a constant while the intercept shifts down, so each smooth is constrained to average to zero over the data. The estimated curves therefore show deviations from the average effect, and a smooth with $k$ basis functions has $k - 1$ coefficients.
+- **Uncertainty is Bayesian.** Standard errors come from the posterior distribution of the coefficients given the penalty. The resulting confidence bands have close to their nominal coverage on average over the range of the curve, rather than at every single point (Nychka, 1988).
+
+`GeneralizedAdditiveRegressor` follows the conventions of R's [mgcv](https://cran.r-project.org/package=mgcv) package: the formula syntax, the bases and the scale of the smoothing parameters are the same, so you can compare results between the two.
 
 ## Simulated insurance claims
 
-We simulate claim counts with a nonlinear effect of the driver's age (high for young drivers, with a bump for older drivers), a seasonal effect that wraps around at the end of the year, region effects and varying exposure.
+We simulate a portfolio of insurance policies so that we can compare the estimates with the true effects. The claim count of each policy depends on
+
+- the driver's age, with a high claim rate for young drivers and a bump for older drivers,
+- the time of the year, with a seasonal pattern that wraps around from December to January,
+- one of 12 regions, each with its own random effect,
+- and the exposure, the fraction of the year that the policy was active.
 
 ```python
 import numpy as np
@@ -61,15 +88,17 @@ print(df.head())
 4  55.157181  0.463655     r9  0.878845       0
 ```
 
+Each row is a policy. `season` is the time of the year as a fraction between 0 (January 1) and 1 (December 31). Most policies have no claim, as is typical for insurance data.
+
 ## Fitting a GAM
 
-Smooth terms go into the formula:
+Smooth terms go into the model formula, next to any ordinary terms:
 
-- `s(age, k=20)` is a P-spline (B-splines with a difference penalty, Eilers and Marx, 1996) with 20 basis functions. One of them is absorbed by the constraint that the smooth sums to zero over the data, which makes it identifiable next to the intercept.
-- `s(season, bs='cc')` is a cyclic cubic regression spline, whose value and first two derivatives match at both ends of the range.
-- `s(region, bs='re')` is a random effect: one coefficient per region with a ridge penalty. Its smoothing parameter is the ratio of the residual variance to the variance of the region effects.
+- `s(age, k=20)` is a smooth function of age built from 20 basis functions. The default basis is a P-spline (Eilers and Marx, 1996). `k` is an upper limit on the complexity of the curve rather than a tuning parameter: choose it large enough for the shape you expect, and the penalty takes care of the rest.
+- `s(season, bs='cc')` is a cyclic smooth, whose value and slope are the same at both ends of the range, so that December 31 joins smoothly with January 1.
+- `s(region, bs='re')` is a random effect: one coefficient per region, all shrunk towards zero by a penalty. This is the smooth counterpart of a categorical variable, and it is useful when a factor has many levels or some levels have little data.
 
-Other options are `bs='cr'` (cubic regression splines), `by=` (one smooth per level of a factor, or a varying coefficient), `select=True` (an extra penalty that can shrink a whole term to zero) and `te(x, z)` for tensor product smooths of several covariates. Parametric terms, such as `C(vehicle_brand)`, can be mixed in as usual.
+The claim count of a policy grows with its exposure, so we model the claim rate per year of exposure with a Poisson model and the logarithm of the exposure as an offset, as for a GLM.
 
 ```python
 model = GeneralizedAdditiveRegressor(
@@ -88,105 +117,73 @@ s(season)   3.110341   8.000000   36.138729  1.233691e-08  1277.416314       8
 s(region)  10.348526  11.000000  148.429620  0.000000e+00     8.830258      12
 ```
 
-The smooth table is the one of mgcv's `summary.gam`. `edf` is the effective degrees of freedom of each term: the age smooth uses about 4.5 of its 19 coefficients. `sp` is the estimated smoothing parameter. The p-values test whether a term is zero (Wood, 2013a, 2013b). They are approximate, and somewhat too small, because they ignore the uncertainty of the smoothing parameters.
+[`smooth_table`][glum.GeneralizedAdditiveRegressor.smooth_table] summarizes each smooth term in one row:
 
-## Term-wise effects with confidence bands
+- `n_coef` is the number of coefficients of the term. The age smooth has 19, one fewer than `k` because of the centering constraint. The random effect has one per region.
+- `edf` is the effective degrees of freedom. The age smooth uses about 4.5 of its 19 coefficients: the curve is clearly nonlinear, but far from as wiggly as it could be. The seasonal smooth needs about 3. The region effect uses 10.3 of 12, so the estimates are shrunk only slightly towards zero; we come back to this below.
+- `chi2` and `p_value` test whether the term has no effect at all. `ref_df` is the reference degrees of freedom of that test. All three terms are clearly significant here; a p-value of 0 means that it is smaller than the floating point precision. The p-values are approximate and tend to be somewhat too small, because they ignore that the smoothing parameters were estimated, so treat borderline values with caution. For families with an estimated dispersion, such as the normal or gamma, the table shows an `F` statistic instead of `chi2`.
+- `sp` is the estimated smoothing parameter. Its scale depends on the basis and the data, so the values are hard to interpret on their own, but you can use them to fix the smoothing parameters later (see below). For a random effect, it determines the variance of the effects.
 
-[`partial_effect`][glum.GeneralizedAdditiveRegressor.partial_effect] returns the contribution of one smooth to the linear predictor and its standard error from the Bayesian posterior covariance matrix (Wood, 2017, section 6.10). Averaged across the function, the bands have close to nominal coverage (Nychka, 1988). Since the smooth sums to zero over the data, we compare it with the true effect centered in the same way.
+The usual GLM output is available as well: [`coef_table`][glum.GeneralizedLinearRegressor.coef_table] lists the individual coefficients with standard errors, `predict` returns expected claim counts for new data, and the information criteria (`aic`, `bic`) count the effective degrees of freedom rather than the number of coefficients.
+
+## The estimated effects
+
+The coefficients of a smooth have no meaning on their own; the curve they form does. [`partial_effect`][glum.GeneralizedAdditiveRegressor.partial_effect] evaluates one smooth term at the rows of a data frame and returns its contribution to the linear predictor (`fit`) and its standard error (`se`). The data frame must contain all covariates of the formula, but only the one of the requested term affects the result.
 
 ```python
 grid = pd.DataFrame({"age": [18, 20, 25, 35, 50, 65, 75, 85], "season": 0.0, "region": "r0"})
-effect = model.partial_effect(grid, "s(age)")
+effect = model.partial_effect(grid, "s(age)").set_index(grid["age"])
 effect["lower"] = effect["fit"] - 1.96 * effect["se"]
 effect["upper"] = effect["fit"] + 1.96 * effect["se"]
-centered_truth = true_age_effect(grid["age"]) - true_age_effect(df["age"]).mean()
-effect["truth"] = centered_truth.to_numpy()
-print(effect.set_index(grid["age"]).round(3))
+effect["rate_ratio"] = np.exp(effect["fit"])
+# The true effect, centered over the data in the same way as the smooth.
+effect["truth"] = true_age_effect(effect.index) - true_age_effect(df["age"]).mean()
+print(effect.round(3))
 ```
 
 ```text
-       fit     se  lower  upper  truth
+       fit     se  lower  upper  rate_ratio  truth
 age
-18   0.459  0.085  0.293  0.626  0.632
-20   0.381  0.063  0.257  0.504  0.455
-25   0.192  0.044  0.107  0.278  0.165
-35  -0.053  0.044 -0.140  0.034 -0.073
-50  -0.167  0.045 -0.255 -0.078 -0.153
-65  -0.015  0.044 -0.101  0.071 -0.056
-75   0.087  0.044  0.001  0.173  0.132
-85  -0.051  0.098 -0.243  0.141 -0.058
+18   0.459  0.085  0.293  0.626       1.583  0.632
+20   0.381  0.063  0.257  0.504       1.463  0.455
+25   0.192  0.044  0.107  0.278       1.212  0.165
+35  -0.053  0.044 -0.140  0.034       0.948 -0.073
+50  -0.167  0.045 -0.255 -0.078       0.847 -0.153
+65  -0.015  0.044 -0.101  0.071       0.985 -0.056
+75   0.087  0.044  0.001  0.173       1.091  0.132
+85  -0.051  0.098 -0.243  0.141       0.950 -0.058
 ```
 
-The penalty pulls the estimate towards a straight line where data are sparse or the function is steep, here at age 18.
+Since the model uses a log link, the effects are on the log scale, and their exponential is a multiplicative factor on the claim rate. An 18-year-old driver has a claim rate about 1.58 times that of a driver with an average age effect, and a 50-year-old about 0.85 times, with the season and region held fixed. `lower` and `upper` are pointwise 95% confidence intervals. They contain the truth everywhere except at age 18, where the truth rises steeply at the edge of the data: the penalty flattens such peaks a little. This is the "on average" coverage mentioned above.
 
-Plotting the effects over the whole range shows this better. We use a light matplotlib style for the figures.
+A plot over the whole range tells the story better. We keep the plotting code in a small helper module, [`plotting.py`](https://github.com/Quantco/glum/blob/main/docs/tutorials/penalized_splines/plotting.py), that calls `partial_effect` on a fine grid and draws the estimate with a 95% band:
 
 ```python
-import matplotlib.pyplot as plt
+from plotting import plot_region_effects, plot_reml_profile, plot_smooth_effects
 
-plt.rcParams.update(
-    {
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "axes.edgecolor": "#999999",
-        "axes.labelcolor": "#191919",
-        "axes.titlesize": 11,
-        "axes.titleweight": "bold",
-        "axes.grid": True,
-        "grid.color": "#e6e6e6",
-        "grid.linewidth": 0.8,
-        "xtick.color": "#666666",
-        "ytick.color": "#666666",
-        "font.size": 10,
-        "lines.linewidth": 2,
-        "legend.frameon": False,
-    }
+reference = {"age": 50.0, "season": 0.0, "region": "r0"}
+plot_smooth_effects(
+    model,
+    df,
+    reference,
+    panels=[
+        ("age", np.linspace(18, 85, 200), true_age_effect, "Driver age"),
+        ("season", np.linspace(0, 1, 200), true_season_effect, "Season (fraction of the year)"),
+    ],
 )
-BLUE, ORANGE, AQUA, GRAY = "#257de0", "#f47230", "#00b894", "#666666"
-
-fig, axes = plt.subplots(1, 2, figsize=(9, 3.6), sharey=True)
-panels = [
-    ("age", np.linspace(18, 85, 200), true_age_effect, "Driver age"),
-    ("season", np.linspace(0, 1, 200), true_season_effect, "Season (fraction of the year)"),
-]
-for ax, (variable, values, truth, label) in zip(axes, panels):
-    grid = pd.DataFrame({"age": 50.0, "season": 0.0, "region": "r0"}, index=range(200))
-    grid[variable] = values
-    effect = model.partial_effect(grid, f"s({variable})")
-    ax.fill_between(
-        values,
-        effect["fit"] - 1.96 * effect["se"],
-        effect["fit"] + 1.96 * effect["se"],
-        color=BLUE,
-        alpha=0.2,
-        linewidth=0,
-        label="95% band",
-    )
-    ax.plot(values, effect["fit"], color=BLUE, label="Estimate")
-    ax.plot(
-        values,
-        truth(values) - truth(df[variable]).mean(),
-        color=GRAY,
-        linestyle="--",
-        linewidth=1.5,
-        label="Truth (centered)",
-    )
-    ax.set_title(f"s({variable})", loc="left")
-    ax.set_xlabel(label)
-axes[0].set_ylabel("Effect on the log claim rate")
-axes[0].legend(loc="upper right")
-fig.tight_layout()
-plt.show()
 ```
 
 ![png](penalized_splines_files/output_0.png)
 
-Both smooths follow the truth closely, and the bands cover it nearly everywhere. The cyclic smooth meets itself at the ends of the year. Each smooth sums to zero over the data, so the curves show deviations from the average effect, and the bands widen where the data cannot pin down the shape, such as at the youngest and oldest ages.
+The blue lines are the estimates, the shaded areas the 95% bands and the dashed lines the true effects. Both smooths recover the true shapes, including the bump around age 75. The bands are widest at the youngest and oldest ages, where there are fewer neighboring observations to inform the curve. The seasonal smooth ends at the same value it starts with, as a cyclic smooth should.
 
-For the random effect, the smoothing parameter gives the standard deviation of the region effects, as mgcv's `gam.vcomp` does:
+## Random effects
+
+A random effect treats the region effects as draws from a normal distribution with an unknown standard deviation. Its smoothing parameter is the ratio of the dispersion to the variance of that distribution, so we can turn it into the standard deviation of the region effects:
 
 ```python
-sd = np.sqrt(model.scale_ / model.smooth_terms_[2].sp[0])
+sp_region = model.smooth_table().loc["s(region)", "sp"]
+sd = np.sqrt(model.scale_ / sp_region)
 print(f"region standard deviation: {sd:.3f} (true value 0.3)")
 ```
 
@@ -194,83 +191,26 @@ print(f"region standard deviation: {sd:.3f} (true value 0.3)")
 region standard deviation: 0.337 (true value 0.3)
 ```
 
-The estimated region effects are the posterior means of the random effects, with intervals from the same Bayesian covariance matrix. The penalty shrinks them towards zero, which matters for regions with few observations; with about 1,700 observations per region, the shrinkage is small here:
+For a Poisson model, the dispersion `scale_` is 1. The estimate of 0.34 is close to the value of 0.3 that we used to simulate the data, which is a good result with only 12 regions.
+
+`partial_effect` also returns the estimated effect of each region:
 
 ```python
-regions_grid = pd.DataFrame({"age": 50.0, "season": 0.0, "region": regions})
-effects = model.partial_effect(regions_grid, "s(region)").set_axis(regions)
-# The intercept absorbs the mean of the true effects.
-effects["truth"] = pd.Series(region_effect) - np.mean(list(region_effect.values()))
-effects = effects.sort_values("fit")
-position = np.arange(len(effects))
-
-fig, ax = plt.subplots(figsize=(6.5, 4.2))
-ax.errorbar(
-    effects["fit"],
-    position,
-    xerr=1.96 * effects["se"],
-    fmt="o",
-    color=BLUE,
-    elinewidth=2,
-    markersize=7,
-    label="Estimate with 95% interval",
-)
-ax.scatter(
-    effects["truth"],
-    position,
-    marker="D",
-    s=40,
-    facecolors="white",
-    edgecolors=GRAY,
-    linewidths=1.5,
-    zorder=3,
-    label="Truth (centered)",
-)
-ax.set_yticks(position, effects.index)
-ax.grid(axis="y", visible=False)
-ax.axvline(0, color="#999999", linewidth=0.8)
-ax.set_xlabel("Region effect on the log claim rate")
-ax.set_title("s(region, bs='re')", loc="left")
-ax.legend(loc="lower right")
-fig.tight_layout()
-plt.show()
+plot_region_effects(model, reference, region_effect)
 ```
 
 ![png](penalized_splines_files/output_1.png)
 
-All twelve intervals cover the true effects.
+The blue dots are the estimated region effects with 95% intervals, sorted from lowest to highest, and the hollow diamonds are the true effects. All twelve intervals contain the truth. The penalty pulls each estimate towards zero, the more so the less data a region has. This is the same idea as credibility weighting in insurance pricing: a small region's estimate borrows strength from the others. Here, each region has about 1,700 policies, so the shrinkage is small, which is why the edf of 10.3 is close to the 12 coefficients.
 
-The usual GLM methods work as well. [`coef_table`][glum.GeneralizedLinearRegressor.coef_table] uses the Bayesian covariance matrix, and the information criteria use the effective degrees of freedom.
+## How the smoothing parameters are chosen
 
-## Fixed smoothing parameters
+Instead of estimating the smoothing parameters, you can fix them with `smoothing="fixed"` and `sp`, given as a list in the order of the formula or as a dictionary keyed by term. To fix only some of them, put `sp` into the formula, as in `s(age, sp=100)`, and leave `smoothing="reml"`. Fixed smoothing parameters are useful to reproduce an earlier fit or a fit from mgcv, or to impose more smoothness than the data alone would suggest.
 
-With `smoothing="fixed"`, the smoothing parameters are given through `sp`, as a list or a mapping from term labels to values. They are on mgcv's scale, so values can be copied between the two. A smoothing parameter can also be fixed in the formula, e.g. `s(age, sp=100)`, while the others are estimated.
-
-```python
-fixed = GeneralizedAdditiveRegressor(
-    formula="claims ~ s(age, k=20) + s(season, bs='cc') + s(region, bs='re')",
-    family="poisson",
-    smoothing="fixed",
-    sp={"s(age)": 1e4, "s(season)": 1.0, "s(region)": 10.0},
-).fit(df, offset=np.log(df["exposure"]))
-print(fixed.smooth_table()[["edf", "sp"]])
-```
-
-```text
-                 edf       sp
-term
-s(age)      3.761199  10000.0
-s(season)   7.951028      1.0
-s(region)  10.269526     10.0
-```
-
-## How REML chooses the smoothness
-
-To see what REML does, we refit the model for a range of smoothing parameters of the age smooth, holding the other two at their estimates, and record the REML criterion (`reml_score_`, the negative log restricted likelihood, so lower is better):
+We use this to see what REML does. We refit the model for a range of smoothing parameters of the age smooth, holding the other two at their estimates, and record the REML criterion `reml_score_`. It is a negative log likelihood, so lower is better.
 
 ```python
-sp_season = model.smooth_terms_[1].sp[0]
-sp_region = model.smooth_terms_[2].sp[0]
+sp_season = model.smooth_table().loc["s(season)", "sp"]
 
 
 def fit_with_age_sp(sp_age):
@@ -283,95 +223,34 @@ def fit_with_age_sp(sp_age):
 
 
 sp_grid = np.logspace(0, 8, 33)
-scores = np.array([fit_with_age_sp(sp).reml_score_ for sp in sp_grid])
-
+scores = [fit_with_age_sp(sp).reml_score_ for sp in sp_grid]
 contrasts = [
-    ("Too wiggly", 1.0, fit_with_age_sp(1.0), ORANGE),
-    ("REML", model.smooth_terms_[0].sp[0], model, BLUE),
-    ("Too smooth", 1e8, fit_with_age_sp(1e8), AQUA),
+    ("Too wiggly", 1.0, fit_with_age_sp(1.0)),
+    ("REML", model.smooth_table().loc["s(age)", "sp"], model),
+    ("Too smooth", 1e8, fit_with_age_sp(1e8)),
 ]
-# Label placement next to each point: offset in points and alignment.
-label_offsets = {
-    "Too wiggly": ((10, 0), "left"),
-    "REML": ((0, 12), "center"),
-    "Too smooth": ((0, 12), "center"),
-}
-ages = pd.DataFrame({"age": np.linspace(18, 85, 200), "season": 0.0, "region": "r0"})
-
-fig, (left, right) = plt.subplots(1, 2, figsize=(9, 3.6))
-left.plot(sp_grid, scores - scores.min(), color=GRAY, linewidth=1.5)
-for name, sp, fit, color in contrasts:
-    score = fit.reml_score_ - scores.min()
-    left.scatter(sp, score, color=color, s=60, zorder=3, edgecolors="white", linewidths=1.5)
-    offset, ha = label_offsets[name]
-    left.annotate(
-        f"{name}\nedf {fit.smooth_terms_[0].edf:.1f}",
-        (sp, score),
-        textcoords="offset points",
-        xytext=offset,
-        ha=ha,
-        va="center" if ha == "left" else "bottom",
-        color="#191919",
-        fontsize=9,
-    )
-left.set_xscale("log")
-left.set_ylim(-3, (scores - scores.min()).max() * 1.15)
-left.set_xlim(0.3, 3e9)
-left.set_xlabel("Smoothing parameter of s(age)")
-left.set_ylabel("REML criterion (relative to minimum)")
-left.set_title("REML criterion", loc="left")
-
-for name, sp, fit, color in contrasts:
-    right.plot(ages["age"], fit.partial_effect(ages, "s(age)")["fit"], color=color, label=name)
-right.plot(
-    ages["age"],
-    true_age_effect(ages["age"]) - true_age_effect(df["age"]).mean(),
-    color=GRAY,
-    linestyle="--",
-    linewidth=1.5,
-    label="Truth (centered)",
-)
-right.set_xlabel("Driver age")
-right.set_ylabel("Effect on the log claim rate")
-right.set_title("Fitted s(age)", loc="left")
-right.legend(loc="upper right")
-fig.tight_layout()
-plt.show()
+plot_reml_profile(sp_grid, scores, contrasts, df, reference, true_age_effect)
 ```
 
 ![png](penalized_splines_files/output_2.png)
 
-A small smoothing parameter lets the age smooth use most of its 19 coefficients and chase noise; a huge one forces it towards a straight line, because the second-order difference penalty does not penalize linear functions. The REML criterion is minimal in between, at the smoothing parameter the estimator found, and that fit is close to the truth. Before GAMs, glum users had to find such a value for every smooth by cross-validation over a grid, which grows exponentially with the number of smooths.
+The left panel shows the REML criterion against the smoothing parameter of the age smooth, on a log scale, and the right panel the age effect for three of the smoothing parameters:
 
-## Penalized splines with `GeneralizedLinearRegressor`
+- With a smoothing parameter of 1, the penalty is weak. The smooth uses 17 effective degrees of freedom and chases noise in the data (orange).
+- With a smoothing parameter of $10^8$, the penalty dominates and leaves a straight line with 1 effective degree of freedom, which misses the shape (green).
+- The criterion is lowest in between, at the smoothing parameter that `GeneralizedAdditiveRegressor` found, and that fit is close to the truth (blue).
 
-[`basis_and_penalty`][glum.basis_and_penalty] returns the basis and penalty matrix of a smooth for an array. They can be used with [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor], e.g. to combine a spline with L1 penalties on other features. The model above's age smooth corresponds to `P2 = sp * S / n` with `alpha=1` (glum divides the deviance by the sum of the weights). [`covariance_matrix(penalized=True)`][glum.GeneralizedLinearRegressor.covariance_matrix] accounts for the penalty in the standard errors.
+In the actual fit, REML searches for this minimum over all smoothing parameters jointly, without a grid.
 
-```python
-from glum import GeneralizedLinearRegressor, basis_and_penalty
+## Where to go next
 
-X, S = basis_and_penalty(df["age"].to_numpy(), bs="ps", k=20)
-glm = GeneralizedLinearRegressor(
-    family="poisson", alpha=1, P2=model.smooth_terms_[0].sp[0] * S / len(df)
-)
-glm.fit(X, df["claims"], offset=np.log(df["exposure"]))
-vcov = glm.covariance_matrix(
-    X, df["claims"], offset=np.log(df["exposure"]), penalized=True
-)
-print(X.shape, np.sqrt(np.diag(vcov))[:4].round(4))
-```
-
-```text
-(20000, 19) [0.0236 0.0637 0.0333 0.0409]
-```
-
-See also [Matt Mills' post](http://statmills.com/2023-11-20-Penalized_Splines_Using_glum/) on building P-splines for glum by hand.
+- Other smooths: `bs='cr'` for cubic regression splines, `by=` for a separate smooth per level of a factor or a smooth that varies the slope of another covariate, `select=True` for an extra penalty that can remove a term entirely, and `te(x, z)` for a smooth surface in two or more covariates. See [`GeneralizedAdditiveRegressor`][glum.GeneralizedAdditiveRegressor] for details.
+- Parametric terms, such as `C(vehicle_brand)` or `log(density)`, can be added to the formula as usual. Use `alpha` to add a ridge penalty to them.
+- All families and links of [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor] are supported, as are sample weights, offsets, and robust or clustered standard errors.
+- To use a single penalized spline inside a [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor], for example together with L1 penalties on other features, build its basis and penalty with [`basis_and_penalty`][glum.basis_and_penalty].
 
 ## References
 
 - Eilers, P. H. C. and Marx, B. D. (1996). Flexible smoothing with B-splines and penalties. Statistical Science 11(2), 89-121.
 - Nychka, D. (1988). Bayesian confidence intervals for smoothing splines. Journal of the American Statistical Association 83(404), 1134-1143.
-- Wood, S. N. (2013a). On p-values for smooth components of an extended generalized additive model. Biometrika 100(1), 221-228.
-- Wood, S. N. (2013b). A simple test for random effects in regression models. Biometrika 100(4), 1005-1010.
 - Wood, S. N. (2017). Generalized Additive Models: An Introduction with R, 2nd ed. CRC Press.
-- Wood, S. N. and Fasiolo, M. (2017). A generalized Fellner-Schall method for smoothing parameter optimization with application to Tweedie location, scale and shape models. Biometrics 73(4), 1071-1081.

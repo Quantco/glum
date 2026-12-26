@@ -722,6 +722,30 @@ def basis_and_penalty(
     -------
     tuple of numpy.ndarray
         The basis (n, k') and the penalty (k', k').
+
+    Examples
+    --------
+    The basis and penalty can be used to fit a penalized spline with
+    :class:`~glum.GeneralizedLinearRegressor`, for example to combine it with
+    L1 penalties on other features. glum divides the deviance by the sum of the
+    weights, so a smoothing parameter ``sp`` on mgcv's scale corresponds to
+    ``P2 = sp * S / n`` with ``alpha=1``. Pass ``penalized=True`` to
+    :meth:`~glum.GeneralizedLinearRegressor.covariance_matrix` to get standard
+    errors that account for the penalty.
+
+    >>> import numpy as np
+    >>> from glum import GeneralizedLinearRegressor, basis_and_penalty
+    >>> rng = np.random.default_rng(0)
+    >>> x = rng.uniform(0, 1, 500)
+    >>> y = np.sin(2 * np.pi * x) + rng.normal(0, 0.3, 500)
+    >>> X, S = basis_and_penalty(x, bs="ps", k=10)
+    >>> X.shape, S.shape
+    ((500, 9), (9, 9))
+    >>> sp = 1.0
+    >>> model = GeneralizedLinearRegressor(alpha=1, P2=sp * S / len(x)).fit(X, y)
+    >>> covariance = model.covariance_matrix(X, y, penalized=True)
+    >>> covariance.shape
+    (10, 10)
     """
     x = _to_numpy(x)
     marginal = _make_marginal(x, bs, _default_k(bs, k, tensor=False), m)
