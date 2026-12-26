@@ -678,3 +678,48 @@ def test_row_quadratic_forms_match_dense_computation(intercept, drop_first):
     np.testing.assert_allclose(
         _row_quadratic_forms(X, A, intercept), expected, atol=1e-12
     )
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_performance_iteration_close_to_reml(case):
+    # Performance iteration estimates the smoothing parameters of the working
+    # linear model of each IRLS step. For the Gaussian family with identity
+    # link, this is the REML estimate; for other families, it is close to it.
+    fit = _load(case)["fits"]["reml_newton"]
+    model = _fit(case, optimizer="perf")
+    assert model.converged_
+    gaussian = CASES[case][1] == "normal"
+    np.testing.assert_allclose(
+        model.linear_predictor(_data(), offset=_offset(case, _data())),
+        fit["linear_predictors"],
+        atol=1e-4 if gaussian else 5e-2,
+    )
+    np.testing.assert_allclose(
+        model.edf_total_, fit["edf_total"], rtol=1e-3 if gaussian else 5e-2
+    )
+    assert model.reml_score_ >= fit["criterion"] - 1e-6
+    assert model.reml_score_ <= fit["criterion"] + (1e-3 if gaussian else 5e-2)
+
+
+def test_performance_iteration_with_fixed_sp():
+    # Smoothing parameters fixed through `sp` stay fixed; for the Gaussian
+    # family, the others are the REML estimates given them.
+    fixed = {"s(x1)": 5.0}
+    perf = _fit("fit_gaussian", optimizer="perf", sp=fixed)
+    reml = _fit("fit_gaussian", sp=fixed)
+    assert perf.smooth_terms_[0].sp == [5.0]
+    np.testing.assert_allclose(perf.edf_total_, reml.edf_total_, rtol=1e-4)
+    np.testing.assert_allclose(
+        perf.linear_predictor(_data()), reml.linear_predictor(_data()), atol=1e-4
+    )
+
+
+def test_performance_iteration_rejects_constraints():
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"x": rng.uniform(size=100), "y": rng.normal(size=100)})
+    with pytest.raises(ValueError, match="does not support bounds"):
+        GeneralizedAdditiveRegressor(
+            formula="y ~ s(x)",
+            optimizer="perf",
+            monotonic_constraints={"x": "increasing"},
+        ).fit(df)

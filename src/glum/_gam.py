@@ -129,7 +129,7 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
     smoothing : {"reml", "fixed"}, optional (default="reml")
         How smoothing parameters are chosen. `"reml"` estimates them (except
         those fixed through `sp`). `"fixed"` uses `sp` for all of them.
-    optimizer : {"bfgs", "efs"}, optional (default="bfgs")
+    optimizer : {"bfgs", "efs", "perf"}, optional (default="bfgs")
         How the REML criterion is optimized. `"efs"` uses extended
         Fellner-Schall updates only. These are cheap and exact at the optimum
         for the Gaussian family with identity link, but for other families
@@ -137,6 +137,13 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         parameters. `"bfgs"` starts from the EFS solution and minimizes the
         exact Laplace-approximate REML criterion with L-BFGS-B and analytic
         gradients, which matches mgcv's default `method = "REML"`.
+        `"perf"` uses performance iteration (Gu, 1992; Wood, 2017, section
+        6.3), which estimates the smoothing parameters of the working linear
+        model of each penalized IRLS step. Each step needs a single pass over
+        the data, which makes it much faster for large data sets. The result
+        is close to, but not exactly, the REML estimate for families other
+        than the Gaussian with identity link, as with mgcv's `bam`. It does
+        not support bounds or monotonic constraints.
     sp : sequence of float or mapping, optional (default=None)
         Fixed smoothing parameters, either one value per penalty in the order
         of `smooth_terms_` or a mapping from term labels (`"s(x1)"`) to a
@@ -289,9 +296,9 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             raise ValueError(
                 f"smoothing must be 'reml' or 'fixed'; got {self.smoothing!r}."
             )
-        if self.optimizer not in ("bfgs", "efs"):
+        if self.optimizer not in ("bfgs", "efs", "perf"):
             raise ValueError(
-                f"optimizer must be 'bfgs' or 'efs'; got {self.optimizer!r}."
+                f"optimizer must be 'bfgs', 'efs' or 'perf'; got {self.optimizer!r}."
             )
         if not isinstance(self.max_outer_iter, int) or self.max_outer_iter < 1:
             raise ValueError("max_outer_iter must be a positive integer.")
@@ -1313,13 +1320,169 @@ class _GamProblem:
         sp = full(result.x)
         return sp, self.fit(sp), int(result.nit), bool(result.success)
 
+    # Performance iteration
+
+    def standardized(self, intercept: float, beta: np.ndarray) -> np.ndarray:
+        """Coefficients for glum's solver; the inverse of `unstandardized`."""
+        model = self.model
+        if model.col_stds_ is None:
+            scale = np.ones_like(beta)
+        else:
+            scale = _one_over_var_inf_to_val(model.col_stds_, 1.0)
+        coef = beta / scale
+        if self.fit_intercept:
+            return np.concatenate([[intercept + model.col_means_ @ beta], coef])
+        return coef
+
+    def penalized_deviance(self, b: np.ndarray, sp: np.ndarray) -> tuple:
+        # The penalized deviance of the coefficients b (intercept first) and
+        # the linear predictor.
+        intercept = b[0] if self.fit_intercept else 0.0
+        eta = self.linear_predictor(intercept, b[self.offset_idx :])
+        mu = self.link.inverse(eta)
+        deviance = self.family.deviance(self.y, mu, sample_weight=self.weights)
+        return float(deviance + b @ self.total_penalty(sp) @ b), eta
+
+    def working_reml(self, rho: np.ndarray, work: dict) -> tuple:
+        """REML criterion of the working linear model and its gradient.
+
+        The working model regresses the working response z on the design with
+        the IRLS weights W. Given `G = X'WX`, `r = X'Wz` and `z'Wz`, its
+        penalized least squares fit is `b = (G + S)^{-1} r`, and the residual
+        sum of squares plus penalty is `Q = z'Wz - b'r`. The criterion is
+        `Q / (2 phi) + log|G + S| / 2 - log|S|_+ / 2` plus the terms in the
+        dispersion, which is 1 for families with known dispersion and is
+        otherwise profiled out as `Q / (n - p + rank(S))`. The gradient
+        follows from the envelope theorem for b and phi.
+        """
+        sp = self.with_fixed(np.exp(rho))
+        S = self.total_penalty(sp)
+        H = work["G"] + S
+        try:
+            factor = linalg.cho_factor(H)
+        except linalg.LinAlgError:
+            return np.inf, np.zeros_like(rho), None
+        b = linalg.cho_solve(factor, work["r"])
+        Q = max(work["zz"] - b @ work["r"], 1e-300)
+        logdet_H = 2 * np.sum(np.log(np.abs(np.diag(factor[0]))))
+        rank_S, logdet_S = self.logdet_penalty(sp)
+        if self.known_scale:
+            phi = 1.0
+            value = Q / 2
+        else:
+            n_free = max(self.n - (self.p - rank_S), 1)
+            phi = Q / n_free
+            value = n_free / 2 * (1 + np.log(2 * np.pi * phi))
+        value += 0.5 * (logdet_H - logdet_S)
+        H_inv = linalg.cho_solve(factor, np.eye(self.p))
+        grad = np.zeros(len(sp))
+        for i, term in enumerate(self.terms):
+            cols = term.columns + self.offset_idx
+            S_pinv = _penalty_pinv(self.term_penalty(i, sp), term.rank)
+            H_inv_block = H_inv[np.ix_(cols, cols)]
+            for j in self.term_penalties[i]:
+                S_j = self.penalties[j][1]
+                grad[j] = (
+                    0.5
+                    * sp[j]
+                    * (
+                        b[cols] @ S_j @ b[cols] / phi
+                        + np.sum(H_inv_block * S_j)
+                        - np.sum(S_pinv * S_j)
+                    )
+                )
+        return float(value), grad, b
+
+    def run_perf(self, sp: np.ndarray, max_iter: int, tol: float) -> tuple:
+        """Performance iteration: alternate IRLS steps and REML for their working model.
+
+        Each step forms the working weights and response at the current
+        coefficients, computes the cross products of the working model in one
+        pass over the data, and estimates the smoothing parameters of the
+        working model by minimizing its REML criterion, which does not need
+        the data again. The new coefficients are the penalized least squares
+        fit of the working model, halved towards the previous ones if they
+        increase the penalized deviance at the new smoothing parameters.
+        """
+        free = ~self.fixed
+        intercept, beta = self.unstandardized(self._coef)
+        b = np.concatenate([[intercept], beta]) if self.fit_intercept else beta
+        offset = 0.0 if self.offset is None else self.offset
+        old, eta = self.penalized_deviance(b, sp)
+        converged = False
+        n_iter = 0
+        for n_iter in range(1, max_iter + 1):
+            mu = self.link.inverse(eta)
+            W = self.fisher_weights(eta)
+            z = eta - offset + (self.y - mu) / self.link.inverse_derivative(eta)
+            Wz = W * z
+            r = self.X.transpose_matvec(Wz)
+            if self.fit_intercept:
+                r = np.concatenate([[Wz.sum()], r])
+            work = {
+                "G": _safe_sandwich_dot(self.X, W, intercept=self.fit_intercept),
+                "r": r,
+                "zz": float(Wz @ z),
+            }
+            rho = np.log(sp)
+
+            def objective(rho_free, work=work, rho=rho):
+                full = rho.copy()
+                full[free] = rho_free
+                value, grad, _ = self.working_reml(full, work)
+                return value, grad[free]
+
+            if free.any():
+                result = optimize.minimize(
+                    objective,
+                    rho[free],
+                    jac=True,
+                    method="L-BFGS-B",
+                    bounds=[(_LOG_SP_MIN, _LOG_SP_MAX)] * int(free.sum()),
+                    options={"maxiter": 200, "ftol": 1e-12, "gtol": 1e-8},
+                )
+                rho[free] = result.x
+            sp = self.with_fixed(np.exp(rho))
+            _, _, b_new = self.working_reml(rho, work)
+            if b_new is None:
+                break
+            # Step halving at the new smoothing parameters.
+            current, _ = self.penalized_deviance(b, sp)
+            new, eta_new = self.penalized_deviance(b_new, sp)
+            for _ in range(20):
+                if new <= current + 1e-10 * abs(current):
+                    break
+                b_new = (b + b_new) / 2
+                new, eta_new = self.penalized_deviance(b_new, sp)
+            b, eta = b_new, eta_new
+            change = abs(new - old)
+            old = new
+            if change <= tol * 1e-1 * (abs(new) + 1):
+                converged = True
+                break
+        intercept = b[0] if self.fit_intercept else 0.0
+        self._coef = self.standardized(intercept, b[self.offset_idx :])
+        return sp, self.fit(sp), n_iter, converged
+
     def run(self, coef: np.ndarray) -> dict:
         model = self.model
         self._coef = coef
         estimate = model.smoothing == "reml" and not self.fixed.all()
         n_outer = 0
         converged = True
-        if estimate:
+        if estimate and model.optimizer == "perf":
+            if (
+                self.lower_bounds is not None
+                or self.upper_bounds is not None
+                or self.A_ineq is not None
+            ):
+                raise ValueError(
+                    "optimizer='perf' does not support bounds or monotonic constraints."
+                )
+            sp, state, n_outer, converged = self.run_perf(
+                self.initial_sp(), model.max_outer_iter, model.outer_tol
+            )
+        elif estimate:
             sp = self.initial_sp()
             sp, state, n_efs, converged = self.run_efs(
                 sp, model.max_outer_iter, model.outer_tol
