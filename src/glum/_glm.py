@@ -3486,7 +3486,10 @@ def _group_sum(groups: np.ndarray, data: tm.MatrixBase):
     """Sum over groups."""
     ngroups = len(np.unique(groups))
     out = np.empty((ngroups, data.shape[1]))
-    eye_n = sps.eye(ngroups, format="csc")[:, groups]
+    # The columns of the identity matrix at the groups. Built directly, as
+    # sps.eye is deprecated.
+    n = len(groups)
+    eye_n = sps.csc_array((np.ones(n), (groups, np.arange(n))), shape=(ngroups, n))
     for i in range(data.shape[1]):
         out[:, i] = safe_toarray(eye_n @ data.getcol(i).unpack()).ravel()
     return out
