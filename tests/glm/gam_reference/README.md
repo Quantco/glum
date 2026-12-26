@@ -1,6 +1,6 @@
 # mgcv reference results for GAMs
 
-Ground truth from R's mgcv for the GAM work described in `GAM_PLAN.md`. `test_gam_reference.py` checks the conventions below against glum's existing `P2` machinery. Use the same fixtures for the GAM implementation as it lands.
+Ground truth from R's mgcv for `GeneralizedAdditiveRegressor`. `test_gam_reference.py` checks the conventions below against glum's `P2` machinery, and `test_gam.py` and `test_smooth.py` compare the GAM implementation with the same fixtures.
 
 ## Regenerating
 
