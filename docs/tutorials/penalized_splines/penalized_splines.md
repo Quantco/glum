@@ -119,6 +119,70 @@ age
 
 The penalty pulls the estimate towards a straight line where data are sparse or the function is steep, here at age 18.
 
+Plotting the effects over the whole range shows this better. We use a light matplotlib style for the figures.
+
+```python
+import matplotlib.pyplot as plt
+
+plt.rcParams.update(
+    {
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.edgecolor": "#999999",
+        "axes.labelcolor": "#191919",
+        "axes.titlesize": 11,
+        "axes.titleweight": "bold",
+        "axes.grid": True,
+        "grid.color": "#e6e6e6",
+        "grid.linewidth": 0.8,
+        "xtick.color": "#666666",
+        "ytick.color": "#666666",
+        "font.size": 10,
+        "lines.linewidth": 2,
+        "legend.frameon": False,
+    }
+)
+BLUE, ORANGE, AQUA, GRAY = "#257de0", "#f47230", "#00b894", "#666666"
+
+fig, axes = plt.subplots(1, 2, figsize=(9, 3.6), sharey=True)
+panels = [
+    ("age", np.linspace(18, 85, 200), true_age_effect, "Driver age"),
+    ("season", np.linspace(0, 1, 200), true_season_effect, "Season (fraction of the year)"),
+]
+for ax, (variable, values, truth, label) in zip(axes, panels):
+    grid = pd.DataFrame({"age": 50.0, "season": 0.0, "region": "r0"}, index=range(200))
+    grid[variable] = values
+    effect = model.partial_effect(grid, f"s({variable})")
+    ax.fill_between(
+        values,
+        effect["fit"] - 1.96 * effect["se"],
+        effect["fit"] + 1.96 * effect["se"],
+        color=BLUE,
+        alpha=0.2,
+        linewidth=0,
+        label="95% band",
+    )
+    ax.plot(values, effect["fit"], color=BLUE, label="Estimate")
+    ax.plot(
+        values,
+        truth(values) - truth(df[variable]).mean(),
+        color=GRAY,
+        linestyle="--",
+        linewidth=1.5,
+        label="Truth (centered)",
+    )
+    ax.set_title(f"s({variable})", loc="left")
+    ax.set_xlabel(label)
+axes[0].set_ylabel("Effect on the log claim rate")
+axes[0].legend(loc="upper right")
+fig.tight_layout()
+plt.show()
+```
+
+![png](penalized_splines_files/output_0.png)
+
+Both smooths follow the truth closely, and the bands cover it nearly everywhere. The cyclic smooth meets itself at the ends of the year. Each smooth sums to zero over the data, so the curves show deviations from the average effect, and the bands widen where the data cannot pin down the shape, such as at the youngest and oldest ages.
+
 For the random effect, the smoothing parameter gives the standard deviation of the region effects, as mgcv's `gam.vcomp` does:
 
 ```python
@@ -129,6 +193,52 @@ print(f"region standard deviation: {sd:.3f} (true value 0.3)")
 ```text
 region standard deviation: 0.337 (true value 0.3)
 ```
+
+The estimated region effects are the posterior means of the random effects, with intervals from the same Bayesian covariance matrix. The penalty shrinks them towards zero, which matters for regions with few observations; with about 1,700 observations per region, the shrinkage is small here:
+
+```python
+regions_grid = pd.DataFrame({"age": 50.0, "season": 0.0, "region": regions})
+effects = model.partial_effect(regions_grid, "s(region)").set_axis(regions)
+# The intercept absorbs the mean of the true effects.
+effects["truth"] = pd.Series(region_effect) - np.mean(list(region_effect.values()))
+effects = effects.sort_values("fit")
+position = np.arange(len(effects))
+
+fig, ax = plt.subplots(figsize=(6.5, 4.2))
+ax.errorbar(
+    effects["fit"],
+    position,
+    xerr=1.96 * effects["se"],
+    fmt="o",
+    color=BLUE,
+    elinewidth=2,
+    markersize=7,
+    label="Estimate with 95% interval",
+)
+ax.scatter(
+    effects["truth"],
+    position,
+    marker="D",
+    s=40,
+    facecolors="white",
+    edgecolors=GRAY,
+    linewidths=1.5,
+    zorder=3,
+    label="Truth (centered)",
+)
+ax.set_yticks(position, effects.index)
+ax.grid(axis="y", visible=False)
+ax.axvline(0, color="#999999", linewidth=0.8)
+ax.set_xlabel("Region effect on the log claim rate")
+ax.set_title("s(region, bs='re')", loc="left")
+ax.legend(loc="lower right")
+fig.tight_layout()
+plt.show()
+```
+
+![png](penalized_splines_files/output_1.png)
+
+All twelve intervals cover the true effects.
 
 The usual GLM methods work as well. [`coef_table`][glum.GeneralizedLinearRegressor.coef_table] uses the Bayesian covariance matrix, and the information criteria use the effective degrees of freedom.
 
@@ -153,6 +263,85 @@ s(age)      3.761199  10000.0
 s(season)   7.951028      1.0
 s(region)  10.269526     10.0
 ```
+
+## How REML chooses the smoothness
+
+To see what REML does, we refit the model for a range of smoothing parameters of the age smooth, holding the other two at their estimates, and record the REML criterion (`reml_score_`, the negative log restricted likelihood, so lower is better):
+
+```python
+sp_season = model.smooth_terms_[1].sp[0]
+sp_region = model.smooth_terms_[2].sp[0]
+
+
+def fit_with_age_sp(sp_age):
+    return GeneralizedAdditiveRegressor(
+        formula="claims ~ s(age, k=20) + s(season, bs='cc') + s(region, bs='re')",
+        family="poisson",
+        smoothing="fixed",
+        sp={"s(age)": sp_age, "s(season)": sp_season, "s(region)": sp_region},
+    ).fit(df, offset=np.log(df["exposure"]))
+
+
+sp_grid = np.logspace(0, 8, 33)
+scores = np.array([fit_with_age_sp(sp).reml_score_ for sp in sp_grid])
+
+contrasts = [
+    ("Too wiggly", 1.0, fit_with_age_sp(1.0), ORANGE),
+    ("REML", model.smooth_terms_[0].sp[0], model, BLUE),
+    ("Too smooth", 1e8, fit_with_age_sp(1e8), AQUA),
+]
+# Label placement next to each point: offset in points and alignment.
+label_offsets = {
+    "Too wiggly": ((10, 0), "left"),
+    "REML": ((0, 12), "center"),
+    "Too smooth": ((0, 12), "center"),
+}
+ages = pd.DataFrame({"age": np.linspace(18, 85, 200), "season": 0.0, "region": "r0"})
+
+fig, (left, right) = plt.subplots(1, 2, figsize=(9, 3.6))
+left.plot(sp_grid, scores - scores.min(), color=GRAY, linewidth=1.5)
+for name, sp, fit, color in contrasts:
+    score = fit.reml_score_ - scores.min()
+    left.scatter(sp, score, color=color, s=60, zorder=3, edgecolors="white", linewidths=1.5)
+    offset, ha = label_offsets[name]
+    left.annotate(
+        f"{name}\nedf {fit.smooth_terms_[0].edf:.1f}",
+        (sp, score),
+        textcoords="offset points",
+        xytext=offset,
+        ha=ha,
+        va="center" if ha == "left" else "bottom",
+        color="#191919",
+        fontsize=9,
+    )
+left.set_xscale("log")
+left.set_ylim(-3, (scores - scores.min()).max() * 1.15)
+left.set_xlim(0.3, 3e9)
+left.set_xlabel("Smoothing parameter of s(age)")
+left.set_ylabel("REML criterion (relative to minimum)")
+left.set_title("REML criterion", loc="left")
+
+for name, sp, fit, color in contrasts:
+    right.plot(ages["age"], fit.partial_effect(ages, "s(age)")["fit"], color=color, label=name)
+right.plot(
+    ages["age"],
+    true_age_effect(ages["age"]) - true_age_effect(df["age"]).mean(),
+    color=GRAY,
+    linestyle="--",
+    linewidth=1.5,
+    label="Truth (centered)",
+)
+right.set_xlabel("Driver age")
+right.set_ylabel("Effect on the log claim rate")
+right.set_title("Fitted s(age)", loc="left")
+right.legend(loc="upper right")
+fig.tight_layout()
+plt.show()
+```
+
+![png](penalized_splines_files/output_2.png)
+
+A small smoothing parameter lets the age smooth use most of its 19 coefficients and chase noise; a huge one forces it towards a straight line, because the second-order difference penalty does not penalize linear functions. The REML criterion is minimal in between, at the smoothing parameter the estimator found, and that fit is close to the truth. Before GAMs, glum users had to find such a value for every smooth by cross-validation over a grid, which grows exponentially with the number of smooths.
 
 ## Penalized splines with `GeneralizedLinearRegressor`
 
