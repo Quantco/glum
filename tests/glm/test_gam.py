@@ -570,16 +570,45 @@ def test_overlapping_terms_match_mgcv_at_fixed_sp(case):
 def test_overlap_deletes_columns_of_the_interaction():
     # te(x1, x2) contains linear functions of x1 and of x2, which none of the
     # penalties act on. Two of its columns are deleted; the main effects are
-    # kept intact, as in mgcv.
+    # kept intact, as in mgcv. Which two does not change the fitted values,
+    # which agree with mgcv's in test_overlapping_terms_match_mgcv_at_fixed_sp.
     model = _fit_overlap("fit_overlap_gaussian", _data(), smoothing="fixed", sp=[1] * 4)
     assert [len(t.columns) for t in model.smooth_terms_] == [9, 9, 22]
     assert len(model.coef_) == len(model.feature_names_) == 40
-    # Here the same columns are deleted as in mgcv, so the coefficients agree.
-    reference = _load("fit_overlap_gaussian")["fits"]["fixed"]
-    np.testing.assert_allclose(_all_coef(model), reference["coefficients"], atol=1e-8)
-    np.testing.assert_allclose(_smooth_edf(model), reference["smooth_edf"], rtol=1e-6)
+    term = "te(x1, x2, bs='ps', k=5)"
+    kept = [name for name in model.feature_names_ if name.startswith(term)]
+    deleted = [i for i in range(1, 25) if f"{term}[{i}]" not in kept]
+    assert deleted == [20, 24]
     effect = model.partial_effect(_newdata(), "te(x1,x2)")
     assert np.all(np.isfinite(effect.to_numpy()))
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_deleted_columns_do_not_depend_on_the_eigenbasis(seed, monkeypatch):
+    # The flat directions span a space of dimension two here, of which an
+    # eigendecomposition can return any orthonormal basis (it differs between
+    # BLAS libraries). The deleted columns must not depend on it.
+    import glum._gam_identifiability as identifiability
+
+    eigh = np.linalg.eigh
+    rng = np.random.default_rng(seed)
+
+    def rotated_eigh(a):
+        # Rotate the eigenvectors of (numerically) zero eigenvalues.
+        values, vectors = eigh(a)
+        null = values <= 1e-12 * max(values.max(), 0.0)
+        rotation = np.linalg.qr(rng.normal(size=(null.sum(), null.sum())))[0]
+        vectors = vectors.copy()
+        vectors[:, null] = vectors[:, null] @ rotation
+        return values, vectors
+
+    base = _fit_overlap("fit_overlap_gaussian", _data(), smoothing="fixed", sp=[1] * 4)
+    monkeypatch.setattr(identifiability.np.linalg, "eigh", rotated_eigh)
+    rotated = _fit_overlap(
+        "fit_overlap_gaussian", _data(), smoothing="fixed", sp=[1] * 4
+    )
+    assert rotated.feature_names_ == base.feature_names_
+    np.testing.assert_allclose(_all_coef(rotated), _all_coef(base), atol=1e-8)
 
 
 @pytest.mark.parametrize("case", OVERLAP_CASES)

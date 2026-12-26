@@ -14,8 +14,10 @@ such flat direction, we delete one column of a smooth term (that is, fix its
 coefficient at zero). The fitted values do not depend on which column is
 deleted. We take it from the term with the most covariates, so that main
 effects stay intact when they overlap with interactions, and within that term
-the column with the largest coefficient in the direction, which keeps the
-remaining columns well conditioned.
+the column that takes the largest part in the flat directions, which keeps the
+remaining columns well conditioned. The choice depends only on the space of
+flat directions, not on the basis of it that an eigendecomposition happens to
+return, so that it is the same on every platform.
 """
 
 from collections.abc import Sequence
@@ -32,8 +34,11 @@ _NULL_SPACE_TOL = 1e-8
 # relative singular value of 1e-6.
 _FLAT_TOL = 1e-12
 # Only terms whose columns carry at least this fraction of the largest
-# coefficient of a flat direction are considered for deleting a column.
+# part in the flat directions are considered for deleting a column.
 _PIVOT_TOL = 0.1
+# Parts that differ by less than this relative amount count as equal; the first
+# such column is deleted, so that rounding errors do not decide.
+_TIE_TOL = 1e-8
 
 
 def flat_direction_drops(
@@ -79,24 +84,30 @@ def flat_direction_drops(
     # Flat directions are unpenalized directions d = N u with X d = 0, that is,
     # with u in the null space of N' X' W X N.
     values, vectors = np.linalg.eigh(N.T @ gram @ N)
-    directions = N @ vectors[:, values <= _FLAT_TOL * max(values.max(), 0.0)]
+    D = N @ vectors[:, values <= _FLAT_TOL * max(values.max(), 0.0)]
+    D, _ = np.linalg.qr(D)
 
-    # For each direction, delete the smooth column that carries most of it
-    # among the terms with the most covariates that carry a good part of it,
-    # and eliminate that coefficient from the remaining directions.
+    # The part a coefficient takes in the flat directions is the norm of its
+    # row of the orthonormal basis D, which is the same for any such basis.
+    # Delete the smooth column with the largest part among the terms with the
+    # most covariates that take a good part, then restrict the flat directions
+    # to those in which that coefficient is zero, and repeat.
     candidate = priority >= 0
     chosen = []
-    for k in range(directions.shape[1]):
-        d = directions[:, k]
-        size = np.abs(d) * candidate
-        if size.max() == 0:
-            continue
-        eligible = size > _PIVOT_TOL * size.max()
+    while D.shape[1] > 0:
+        size = np.linalg.norm(D, axis=1) * candidate
+        if np.max(size) == 0:
+            break
+        eligible = size > _PIVOT_TOL * np.max(size)
         preferred = eligible & (priority == priority[eligible].max())
-        j = int(np.argmax(np.where(preferred, size, 0.0)))
+        size = np.where(preferred, size, 0.0)
+        j = int(np.flatnonzero(size >= (1 - _TIE_TOL) * np.max(size))[0])
         chosen.append(j)
         candidate[j] = False
-        directions[:, k + 1 :] -= np.outer(d / d[j], directions[j, k + 1 :])
+        # The directions in the span of D with a zero coefficient j, as an
+        # orthonormal basis: D times the orthogonal complement of row j.
+        Q, _ = np.linalg.qr(D[j][:, None], mode="complete")
+        D = D @ Q[:, 1:]
 
     drops: dict[int, np.ndarray] = {}
     for i, term in enumerate(terms):
