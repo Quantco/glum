@@ -195,3 +195,42 @@ def test_smooth_interaction_raises():
 def test_invalid_smooth_arguments(kwargs, match):
     with pytest.raises(ValueError, match=match):
         basis_and_penalty(_data()["x1"].to_numpy(), **kwargs)
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "s(x, bs='ps') - 1",
+        "s(x, bs='cr') - 1",
+        "s(x, bs='cc') - 1",
+        "s(x, by=z) - 1",
+        "te(x, w) - 1",
+    ],
+)
+def test_bases_from_distinct_values_match_direct_evaluation(formula, monkeypatch):
+    # For large data with repeated values, bases are evaluated at the distinct
+    # values and expanded. The columns, and the state used for new data, must
+    # be the same as from evaluating the bases at every value.
+    import glum._smooth as smooth
+
+    rng = np.random.default_rng(5)
+    n = 5000
+    data = pd.DataFrame(
+        {
+            "x": rng.integers(0, 40, size=n) / 40,
+            "w": rng.integers(0, 25, size=n) / 25,
+            "z": rng.normal(size=n),
+        }
+    )
+    newdata = data.sample(300, random_state=0)
+    fast = _model_matrix(formula, data)
+    monkeypatch.setattr(
+        smooth, "_unique_values", lambda x: (np.asarray(x, float), None)
+    )
+    direct = _model_matrix(formula, data)
+    np.testing.assert_allclose(fast.to_numpy(), direct.to_numpy(), atol=1e-12)
+    np.testing.assert_allclose(
+        fast.model_spec.get_model_matrix(newdata, context=dict(SMOOTH_TRANSFORMS)),
+        direct.model_spec.get_model_matrix(newdata, context=dict(SMOOTH_TRANSFORMS)),
+        atol=1e-12,
+    )

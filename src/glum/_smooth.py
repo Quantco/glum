@@ -258,9 +258,30 @@ def _make_marginal(x: np.ndarray, bs: str, k: int, m) -> dict:
 
 
 def _marginal_basis(state: dict, x: np.ndarray) -> np.ndarray:
+    unique, inverse = _unique_values(x)
+    if inverse is None:
+        return _basis_at(state, x)
+    return _basis_at(state, unique)[inverse]
+
+
+def _basis_at(state: dict, x: np.ndarray) -> np.ndarray:
     if state["bs"] == "ps":
         return _pspline_basis(x, np.asarray(state["knots"]), state["degree"])
     return _cubic_basis(x, np.asarray(state["knots"]), cyclic=state["bs"] == "cc")
+
+
+def _unique_values(x: np.ndarray) -> tuple[np.ndarray, Optional[np.ndarray]]:
+    # The distinct values of x and the index of each value among them, if
+    # there are clearly fewer distinct values than values. Bases are then
+    # evaluated at the distinct values only, which is much cheaper for large
+    # data sets, where covariates repeat.
+    x = np.asarray(x, dtype=np.float64)
+    if x.ndim != 1 or len(x) < 1000:
+        return x, None
+    unique, inverse = np.unique(x, return_inverse=True)
+    if len(unique) > len(x) // 2:
+        return x, None
+    return unique, inverse.reshape(-1)
 
 
 def _marginal_penalty(state: dict) -> np.ndarray:
@@ -281,12 +302,16 @@ def _penalty_scale(X_raw: np.ndarray, S_raw: np.ndarray) -> float:
     return float(np.linalg.norm(S_raw, 1) / np.linalg.norm(X_raw, np.inf) ** 2)
 
 
-def _sum_to_zero(X_raw: np.ndarray) -> np.ndarray:
+def _sum_to_zero(X_raw: np.ndarray, counts: Optional[np.ndarray] = None) -> np.ndarray:
     # The constraint 1' X b = 0 makes the smooth sum to zero over the data.
     # It is absorbed by reparameterizing b = Z c, where the columns of Z are
     # an orthonormal basis of the complement of the column means of X, from a
-    # Householder QR decomposition (Wood, 2017, section 1.8.1).
-    C = X_raw.mean(axis=0, keepdims=True)
+    # Householder QR decomposition (Wood, 2017, section 1.8.1). With counts,
+    # the rows of X_raw are distinct rows that occur that many times.
+    if counts is None:
+        C = X_raw.mean(axis=0, keepdims=True)
+    else:
+        C = (counts @ X_raw / counts.sum())[None, :]
     Q, _ = np.linalg.qr(C.T, mode="complete")
     return Q[:, 1:]
 
@@ -395,14 +420,21 @@ def s(
     x = _to_numpy(x_series)
     by_kind = None if by is None else ("factor" if _is_categorical(by) else "numeric")
 
+    # Evaluate the basis at the distinct values of x only (all of them if
+    # they barely repeat) and expand it at the end.
+    unique, inverse = _unique_values(x)
     if SMOOTH_STATE_KEY not in _state:
         k_ = _default_k(bs, k, tensor=False)
         marginal = _make_marginal(x, bs, k_, m)
-        X_raw = _marginal_basis(marginal, x)
+        X_raw = _basis_at(marginal, unique)
+        counts = (
+            None if inverse is None else np.bincount(inverse, minlength=len(unique))
+        )
         S_raw = _marginal_penalty(marginal)
+        # The largest absolute row sum, which is the same over distinct rows.
         scale = _penalty_scale(X_raw, S_raw)
         # A numeric `by` variable makes the smooth identifiable on its own.
-        Z = None if by_kind == "numeric" else _sum_to_zero(X_raw)
+        Z = None if by_kind == "numeric" else _sum_to_zero(X_raw, counts)
         S = S_raw / scale if Z is None else Z.T @ (S_raw / scale) @ Z
         S = (S + S.T) / 2
         penalties = [S]
@@ -426,8 +458,11 @@ def s(
         _state[SMOOTH_STATE_KEY] = state
     state = _state[SMOOTH_STATE_KEY]
 
-    X_raw = _marginal_basis(state["marginals"][0], x)
-    X = X_raw if state["Z"] is None else X_raw @ state["Z"]
+    X = _basis_at(state["marginals"][0], unique)
+    if state["Z"] is not None:
+        X = X @ state["Z"]
+    if inverse is not None:
+        X = X[inverse]
     n_cols = X.shape[1]
 
     if state["by_kind"] is None:
