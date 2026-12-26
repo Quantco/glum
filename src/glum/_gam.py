@@ -1104,15 +1104,14 @@ class _GamProblem:
         return self.X.matvec(v)
 
     def leverage(self, H_inv: np.ndarray) -> np.ndarray:
-        # diag(X H^{-1} X') with the intercept column, row by row.
-        if self.fit_intercept:
-            XH = np.column_stack(
-                [self.design_matvec(H_inv[:, k]) for k in range(self.p)]
-            )
-            Xd = np.asarray(self.X.toarray())
-            return XH[:, 0] + np.einsum("ij,ij->i", XH[:, 1:], Xd)
-        XH = np.column_stack([self.design_matvec(H_inv[:, k]) for k in range(self.p)])
-        return np.einsum("ij,ij->i", XH, np.asarray(self.X.toarray()))
+        # diag(X H^{-1} X') with the intercept column, as the sum over the
+        # eigenvectors v_k of H^{-1} of lambda_k (X v_k)^2. This needs O(n)
+        # memory and also works for an indefinite observed Hessian.
+        values, vectors = np.linalg.eigh((H_inv + H_inv.T) / 2)
+        result = np.zeros(self.n)
+        for value, vector in zip(values, vectors.T):
+            result += value * self.design_matvec(vector) ** 2
+        return result
 
     # Extended Fellner-Schall
 
