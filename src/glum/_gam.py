@@ -140,9 +140,19 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         instead of the Bayesian posterior covariance.
     gradient_tol : float, optional (default=1e-8)
         Gradient tolerance of the inner (IRLS) solver.
-
-    Other parameters are as for
-    [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+    solver, max_iter, step_size_tol, lower_bounds, upper_bounds
+        As for [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+        Only the IRLS solvers are supported.
+    monotonic_constraints : dict, optional
+        As for [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+        A constraint on a variable applies to its `bs="ps"` smooths, which
+        are then monotone.
+    expected_information, interaction_separator, categorical_format
+        As for [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+    cat_missing_method, cat_missing_name, copy_X, check_input
+        As for [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+    force_all_finite, verbose
+        As for [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
 
     Attributes
     ----------
@@ -274,13 +284,16 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
 
     # Fitting
 
-    def fit(  # type: ignore[override]
+    def fit(
         self,
         X: ArrayLike,
         y: Optional[ArrayLike] = None,
         sample_weight: Optional[ArrayLike] = None,
         offset: Optional[ArrayLike] = None,
         *,
+        store_covariance_matrix: bool = True,
+        clusters: Optional[np.ndarray] = None,
+        weights_sum: Optional[float] = None,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
     ):
         """Fit the generalized additive model.
@@ -296,6 +309,15 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             `scale * V(mu_i) / sample_weight_i`.
         offset : array-like, optional
             Added to the linear predictor.
+        store_covariance_matrix : bool, optional (default=True)
+            Ignored. The covariance matrix is always stored in
+            `covariance_matrix_`, because inference for smooth terms needs it.
+        clusters : array-like, optional
+            Cluster membership. If given, `covariance_matrix_` is a clustered
+            sandwich estimate, as with `robust=True` (see
+            [`covariance_matrix`][glum.GeneralizedAdditiveRegressor.covariance_matrix]).
+        weights_sum : float, optional
+            Unused.
         context : int or mapping, optional
             Additional context for evaluating the formula (see
             [`GeneralizedLinearRegressor.fit`][glum.GeneralizedLinearRegressor.fit]).
@@ -306,6 +328,7 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         """
         self._validate_hyperparameters()
         self._align_info_logs_emitted: set[str] = set()
+        X_input, y_input, weight_input, offset_input = X, y, sample_weight, offset
         if not nw.dependencies.is_into_dataframe(X):
             raise TypeError("GeneralizedAdditiveRegressor requires a data frame X.")
         for attr in ("_info_criteria",):
@@ -398,12 +421,22 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         self.reml_score_ = result["reml"]
         self.n_outer_iter_ = result["n_outer_iter"]
         self.converged_ = result["converged"]
+        self._Vp = result["Vp"]
         self.covariance_matrix_ = result["Vp"]
         self._Ve = result["Ve"]
         self._penalty_matrix = result["S"]
         self._fisher = result["F"]
         self.smooth_terms_ = result["terms"]
         self._num_obs = len(y)
+        if self.robust or clusters is not None:
+            self.covariance_matrix_ = self.covariance_matrix(
+                X_input,
+                y_input,
+                weight_input,
+                offset_input,
+                clusters=clusters,
+                context=capture_context(context),
+            )
         if self.smoothing == "reml" and not self.converged_:
             warnings.warn(
                 "Smoothing parameter estimation did not converge after "
@@ -575,7 +608,7 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         _robust = self.robust if robust is None else robust
         if not _robust and clusters is None:
             if kind == "bayesian":
-                return self.covariance_matrix_
+                return self._Vp
             if kind == "frequentist":
                 return self._Ve
             raise ValueError(f"kind must be 'bayesian' or 'frequentist'; got {kind!r}.")
@@ -632,7 +665,9 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         Returns
         -------
         pandas.DataFrame
-            Columns `fit` and `se`.
+            Columns `fit` and `se`. The standard errors use
+            `covariance_matrix_`: the Bayesian covariance matrix, or a robust
+            one if the model was fitted with `robust=True` or `clusters`.
         """
         selected = [t for t in self.smooth_terms_ if term in (t.label, t.expression)]
         if not selected:
@@ -677,7 +712,7 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             raise ValueError("The model must be fitted first.")
         offset = int(self.fit_intercept)
         coef = np.concatenate([[self.intercept_], self.coef_]) if offset else self.coef_
-        Vp = np.asarray(self.covariance_matrix_)
+        Vp = np.asarray(self._Vp)
         known_scale = _has_known_dispersion(self._family_instance)
         residual_df = None if known_scale else self._num_obs - self.edf_total_
         # mgcv's edf1 = diag(2 F - F F) with F = (X'WX + S)^{-1} X'WX.

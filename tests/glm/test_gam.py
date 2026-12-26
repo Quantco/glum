@@ -484,3 +484,37 @@ def test_chi2_mixture_matches_closed_forms(k, q):
         np.testing.assert_allclose(
             chi2_mixture_sf(0.0, weights, dfs), stats.f.sf(q, k, k0), atol=5e-6
         )
+
+
+def test_robust_fit_stores_sandwich_covariance():
+    ref = _load("fit_poisson")
+    data = _data()
+    offset = _offset("fit_poisson", data)
+    plain = _fit("fit_poisson", smoothing="fixed", sp=ref["fixed_sp"])
+    robust = _fit("fit_poisson", smoothing="fixed", sp=ref["fixed_sp"], robust=True)
+    np.testing.assert_allclose(
+        robust.covariance_matrix_,
+        plain.covariance_matrix(data, robust=True, offset=offset),
+    )
+    np.testing.assert_allclose(
+        robust.covariance_matrix(robust=False), plain.covariance_matrix_
+    )
+    # The smooth term tests always use the Bayesian covariance matrix.
+    pd.testing.assert_frame_equal(robust.smooth_table(), plain.smooth_table())
+    assert not np.allclose(
+        robust.partial_effect(_newdata(), "s(x1)")["se"],
+        plain.partial_effect(_newdata(), "s(x1)")["se"],
+    )
+
+    model = GeneralizedAdditiveRegressor(
+        formula=CASES["fit_poisson"][0],
+        family="poisson",
+        smoothing="fixed",
+        sp=ref["fixed_sp"],
+    ).fit(data, offset=offset, clusters=data["g"].astype("category").cat.codes)
+    np.testing.assert_allclose(
+        model.covariance_matrix_,
+        plain.covariance_matrix(
+            data, clusters=data["g"].astype("category").cat.codes, offset=offset
+        ),
+    )

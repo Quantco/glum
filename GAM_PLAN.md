@@ -2,7 +2,19 @@
 
 This plan describes how to add generalized additive models (GAMs) to glum: smooth terms in formulas, one smoothing parameter per smooth chosen automatically, and inference that accounts for the penalty. It starts with a survey of existing GAM implementations in R and Python and what glum can learn from them.
 
-Effort: S = days, M = one to two weeks, L = more. Nothing in the repository has been changed yet.
+Effort: S = days, M = one to two weeks, L = more.
+
+## Status
+
+Implemented on the `gam` branch: items 1, 3 to 11. Item 2 turned out to be unnecessary, and item 12 is open. Where the implementation departs from the plan:
+
+- **Smoothing parameter estimation (item 7).** EFS alone stops a few percent away from the REML optimum for non-Gaussian families (and mgcv's EFS often stops even earlier). `GeneralizedAdditiveRegressor` therefore starts with EFS and then minimizes the exact Laplace-approximate REML criterion with L-BFGS-B and analytic gradients (`optimizer="bfgs"`, the default; `optimizer="efs"` skips the second step). This matches mgcv's default Newton REML: the REML scores agree to about 1e-3, mostly much closer, and for all fixtures the criterion is at least as low as mgcv's. As in mgcv, the criterion uses the observed information (which differs from the Fisher information for non-canonical links), the dispersion is profiled out, and prior weights are precision weights. `Vp`, `edf` and the reported scale (Fletcher's estimate) use the Fisher information.
+- **Item 2.** The Fisher information at the solution is recomputed with one sandwich product, so the solvers did not need to change.
+- **Item 1.** `covariance_matrix(penalized=True)` exists for GLMs, but the default still ignores the penalty (with a warning that now mentions the option) rather than going through a deprecation cycle. For GLMs, the dispersion is the Pearson estimate with the effective degrees of freedom and glum's frequency weights; pass `dispersion` to reproduce mgcv's Fletcher estimate.
+- **Public helper (item 3).** It is `glum.basis_and_penalty`, not `glum.smooth.basis_and_penalty`.
+- **Tensor products (item 9).** `te()` includes mgcv's reparameterization of non-cyclic margins (`np = TRUE`), so the model matrix matches mgcv's. `ti()` and `t2()` are not implemented.
+- **P-values (item 10).** They are in `smooth_table()` rather than `coef_table()`. Fully penalized smooths (random effects, cyclic smooths, `select = TRUE`) use mgcv's `reTest` (Wood 2013b), and all probabilities use Imhof's method instead of Davies' algorithm.
+- **Not implemented:** thin plate splines, `ti()`, GCV/UBRE, the smoothing parameter uncertainty correction (`Vc`), tests for parametric terms in the style of `anova.gam`, `id` (shared smoothing parameters) and random slopes. L1 penalties cannot be combined with smooths.
 
 ## Summary
 
@@ -223,7 +235,8 @@ Add a second penalty on each smooth's null space (mgcv `select = TRUE`, the "dou
 ## Validation
 
 - `tests/glm/gam_reference/generate.R` produces reference values with mgcv 1.9-4 (bases, penalties, coefficients, `sp`, edf, `Vp`, `Ve`, scale, REML criterion, term predictions with standard errors) for P-spline, cubic, cyclic, random-effect, factor-by and tensor product smooths across five families. The fixtures are checked in, so CI does not need R. Its README documents the conventions.
-- `tests/glm/test_gam_reference.py` already verifies, with today's glum: fixed-`sp` fits match mgcv to about 1e-13 when fitted as a GLM with `P2 = sum_j sp_j S_j / sum(w)`; the formulas for `Vp`, `Ve`, edf and scale; the constraint absorption; the P-spline basis; formulaic's `cr` and `cc` bases; and the EFS fixed point at mgcv's REML solutions.
+- `tests/glm/test_gam.py`, `tests/glm/test_smooth.py` and `tests/glm/test_penalized_covariance.py` compare the implementation with all fixtures: bases and penalties, model matrices, fixed-`sp` fits, covariances, edf, scale, REML criteria and estimates, term predictions and the smooth table.
+- `tests/glm/test_gam_reference.py` verifies, with the GLM alone: fixed-`sp` fits match mgcv to about 1e-13 when fitted as a GLM with `P2 = sum_j sp_j S_j / sum(w)`; the formulas for `Vp`, `Ve`, edf and scale; the constraint absorption; the P-spline basis; formulaic's `cr` and `cc` bases; and the EFS fixed point at mgcv's REML solutions.
 - With REML, compare `sp` within a few percent and fitted values more tightly. Smooths at the upper bound of `sp` (such as `s(x3)`) are compared on edf and fitted values only.
 - Benchmarks in `glum_benchmarks`: n from 1e5 to 1e7, 5 to 20 smooths, with and without a high-cardinality random effect. Compare with mgcv `gam` and `bam(discrete = TRUE)`, pyGAM and statsmodels `GLMGam`.
 

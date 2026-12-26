@@ -10,6 +10,12 @@ https://semver.org/spec/v2.0.0.html. The most important bits are:
 
 ## Unreleased
 
+**New features:**
+
+- Added [`GeneralizedAdditiveRegressor`][glum.GeneralizedAdditiveRegressor] for generalized additive models (experimental). Smooth terms are declared in the formula with `s()` (P-splines, cubic regression splines, cyclic splines, random effects, factor and numeric `by` variables, `select=True`) and `te()` (tensor products). Smoothing parameters are estimated by REML with extended Fellner-Schall updates refined by L-BFGS-B. Bases, penalties and the smoothing parameter scale follow R's mgcv, and fits, covariance matrices, effective degrees of freedom and smooth term p-values agree with mgcv's. The estimator provides [`partial_effect`][glum.GeneralizedAdditiveRegressor.partial_effect] for term-wise effects with confidence bands and [`smooth_table`][glum.GeneralizedAdditiveRegressor.smooth_table] for mgcv's smooth term summary, and supports monotonic constraints on P-spline smooths. See the new tutorial on generalized additive models.
+- Added [`basis_and_penalty`][glum.basis_and_penalty], which returns the basis and penalty matrix of a smooth for use as features and `P2` in [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+- Added `penalized=True` to [`covariance_matrix`][glum.GeneralizedLinearRegressor.covariance_matrix] for models with an L2 penalty. It returns the Bayesian posterior covariance matrix, estimates the dispersion with the effective degrees of freedom, and uses the penalized Hessian in robust and clustered estimates. The default still ignores the penalty, with a warning that now mentions the new option.
+
 **Bug fix:**
 
 - Fixed [`wald_test`][glum.GeneralizedLinearRegressor.wald_test] raising an `IndexError` when called with `R` but without `r`. The right-hand side now defaults to zero, as documented.
