@@ -74,18 +74,19 @@ def plot_smooth_effects(model, df, reference, panels):
     plt.show()
 
 
-def plot_region_effects(model, reference, true_effects):
+def plot_random_effects(model, df, reference, variable, true_effects):
     """Plot the estimated random effects with 95% intervals and the truth."""
-    regions = list(true_effects)
-    grid = pd.DataFrame(reference, index=range(len(regions)))
-    grid["region"] = regions
-    effects = model.partial_effect(grid, "s(region)").set_axis(regions)
+    levels = list(true_effects)
+    grid = pd.DataFrame(reference, index=range(len(levels)))
+    grid[variable] = levels
+    effects = model.partial_effect(grid, f"s({variable})").set_axis(levels)
     # The intercept absorbs the mean of the true effects.
     effects["truth"] = pd.Series(true_effects) - np.mean(list(true_effects.values()))
+    counts = df[variable].value_counts()
     effects = effects.sort_values("fit")
     position = np.arange(len(effects))
 
-    fig, ax = plt.subplots(figsize=(6.5, 4.2))
+    fig, ax = plt.subplots(figsize=(6.5, 5.2))
     ax.errorbar(
         effects["fit"],
         position,
@@ -107,13 +108,47 @@ def plot_region_effects(model, reference, true_effects):
         zorder=3,
         label="Truth (centered)",
     )
-    ax.set_yticks(position, effects.index)
+    ax.set_yticks(position, [f"{level} ({counts[level]:,})" for level in effects.index])
     ax.grid(axis="y", visible=False)
     ax.axvline(0, color="#999999", linewidth=0.8)
-    ax.set_xlabel("Region effect on the log claim rate")
-    ax.set_title("s(region, bs='re')", loc="left")
-    ax.legend(loc="lower right")
+    ax.set_xlabel(f"{variable.capitalize()} effect on the log claim rate")
+    ax.set_ylabel(f"{variable.capitalize()} (number of policies)")
+    ax.set_title(f"s({variable}, bs='re')", loc="left")
+    ax.legend(loc="upper left")
     fig.tight_layout()
+    plt.show()
+
+
+def plot_surface(model, df, reference, term, x, y, truth):
+    """Plot a two-dimensional smooth next to the true surface.
+
+    `x` and `y` are (variable, grid values, axis label) for the two axes.
+    """
+    (x_name, x_values, x_label), (y_name, y_values, y_label) = x, y
+    xx, yy = np.meshgrid(x_values, y_values)
+    grid = pd.DataFrame(reference, index=range(xx.size))
+    grid[x_name] = xx.ravel()
+    grid[y_name] = yy.ravel()
+    estimate = model.partial_effect(grid, term)["fit"].to_numpy().reshape(xx.shape)
+    true = truth(**{x_name: xx, y_name: yy})
+    true = true - truth(**{x_name: df[x_name], y_name: df[y_name]}).mean()
+    # A symmetric color scale in steps of 0.05, so that white means no effect.
+    limit = np.ceil(np.abs(np.concatenate([estimate.ravel(), true.ravel()])).max() * 20)
+    levels = np.arange(-limit, limit + 1) / 20
+
+    fig, axes = plt.subplots(1, 2, figsize=(9, 4), sharey=True, layout="constrained")
+    for ax, values, title in [
+        (axes[0], estimate, f"Estimate: {term}"),
+        (axes[1], true, "Truth (centered)"),
+    ]:
+        filled = ax.contourf(xx, yy, values, levels=levels, cmap="RdBu_r")
+        ax.contour(xx, yy, values, levels=levels, colors="white", linewidths=0.4)
+        ax.set_title(title, loc="left")
+        ax.set_xlabel(x_label)
+        ax.grid(False)
+        ax.set_aspect(1 / np.cos(np.deg2rad(np.mean(y_values))))
+    axes[0].set_ylabel(y_label)
+    fig.colorbar(filled, ax=axes, label="Effect on the log claim rate", shrink=0.85)
     plt.show()
 
 
