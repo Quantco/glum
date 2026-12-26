@@ -723,3 +723,24 @@ def test_performance_iteration_rejects_constraints():
             optimizer="perf",
             monotonic_constraints={"x": "increasing"},
         ).fit(df)
+
+
+def test_random_effect_with_unused_category():
+    # Categories without observations get no column, as for categorical
+    # terms, and the penalty of the random effect must match.
+    rng = np.random.default_rng(0)
+    n = 500
+    g = pd.Categorical(rng.choice(list("abc"), n), categories=list("abcd"))
+    df = pd.DataFrame({"x": rng.uniform(size=n), "g": g})
+    df["y"] = rng.poisson(np.exp(0.5 * np.sin(6 * df["x"]) + 0.3 * df["g"].cat.codes))
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ s(x) + s(g, bs='re')", family="poisson"
+    ).fit(df)
+    term = model.smooth_terms_[1]
+    assert len(term.columns) == 3
+    assert term.penalties[0].shape == (3, 3)
+    assert np.all(np.isfinite(model.predict(df)))
+    from formulaic.errors import FactorEvaluationError
+
+    with pytest.raises(FactorEvaluationError, match="Unknown levels"):
+        model.predict(df.assign(g=pd.Categorical(["d"] * n, categories=list("abcd"))))

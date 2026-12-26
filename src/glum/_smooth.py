@@ -493,7 +493,10 @@ def _random_effect(data, by, sp, _state: dict):
         raise ValueError("by is not supported for bs='re'.")
     g = data[0]
     if SMOOTH_STATE_KEY not in _state:
-        levels = _categories(g)
+        # The levels that occur, in the order of the categories: like for
+        # categorical terms, tabmat only encodes those.
+        observed = set(pd.unique(_to_labels(g))) - {None}
+        levels = [level for level in _categories(g) if level in observed]
         n_cols = len(levels)
         if len(data) > 2:
             raise ValueError(
