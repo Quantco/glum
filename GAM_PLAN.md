@@ -14,7 +14,8 @@ Implemented on the `gam` branch: items 1, 3 to 11. Item 2 turned out to be unnec
 - **Public helper (item 3).** It is `glum.basis_and_penalty`, not `glum.smooth.basis_and_penalty`.
 - **Tensor products (item 9).** `te()` includes mgcv's reparameterization of non-cyclic margins (`np = TRUE`), so the model matrix matches mgcv's. `ti()` and `t2()` are not implemented.
 - **P-values (item 10).** They are in `smooth_table()` rather than `coef_table()`. Fully penalized smooths (random effects, cyclic smooths, `select = TRUE`) use mgcv's `reTest` (Wood 2013b), and all probabilities use Imhof's method instead of Davies' algorithm.
-- **Not implemented:** thin plate splines, `ti()`, GCV/UBRE, the smoothing parameter uncertainty correction (`Vc`), tests for parametric terms in the style of `anova.gam`, `id` (shared smoothing parameters) and random slopes. L1 penalties cannot be combined with smooths.
+- **Random slopes** (`s(g, x, bs="re")`) work but are not yet compared with mgcv. Polars data frames work but are not tested.
+- What is left is described under [Remaining work](#remaining-work).
 
 ## Summary
 
@@ -231,6 +232,94 @@ Add a second penalty on each smooth's null space (mgcv `select = TRUE`, the "dou
 
 - Matrix-free fits (`irls-cg`, item 3 in `PLAN.md`) do not produce `(H + S)^{-1}`. The traces in EFS can be estimated with Hutchinson's stochastic trace estimator and CG solves.
 - Marginal discretization of smooth covariates (Wood et al. 2017) would need a new tabmat matrix type that computes sandwich products on binned values. Benchmark against `bam(discrete = TRUE)` before starting.
+
+## Remaining work
+
+Ordered by priority. Tier 1 should be done before the estimator stops being experimental. Tier 2 brings it closer to mgcv's feature set. Tier 3 is for later, depending on demand.
+
+| # | Item | Tier | Effort |
+|---|---|---|---|
+| R1 | Inference with active monotonic constraints or bounds | 1 | S to M |
+| R2 | Tests for parametric terms | 1 | S |
+| R3 | Shared smoothing parameters (`id`) | 1 | S |
+| R4 | Test coverage and API review | 1 | S |
+| R5 | Smoothing parameter uncertainty (`Vc`) and corrected AIC | 2 | M |
+| R6 | `ti()` and `t2()` | 2 | S |
+| R7 | Thin plate regression splines | 2 | M |
+| R8 | ML, GCV and UBRE | 2 | S to M |
+| R9 | Large data | 3 | L |
+| R10 | L1 penalties together with smooths | 3 | M to L |
+| R11 | Extended families, diagnostics and conveniences | 3 | S each |
+
+### R1. Inference with active constraints
+
+With `monotonic_constraints` or bounds, the coefficients respect the constraints, but the REML criterion, `edf`, `Vp` and the smooth tests treat the solution as unconstrained. Where a constraint is active, for example a flat stretch of a monotone smooth, this overstates the effective degrees of freedom and the standard errors, and it can pull the smoothing parameter in the wrong direction.
+
+The fix suggested in item 7 is to treat active constraints as equalities. At the solution, collect the rows of `A` with `A b` equal to `b_ineq` within a tolerance, take a basis `N` of their null space, and compute `H`, `log|H|`, the traces and `Vp` in the reduced coordinates `N' H N`, mapping back with `N (N' H N)^{-1} N'`. The active set can change between outer iterations, which makes the REML criterion only piecewise smooth, so the optimizer should fall back to EFS steps when the active set changes. scam's reparameterization (monotone P-splines through cumulative sums of exponentiated coefficients) handles this properly but changes the model, so it is a separate option rather than a fix.
+
+Tests: an equality-constrained fit written as a reparameterized unconstrained model must give the same `edf`, `Vp` and REML score. A monotone truth with an active constraint must give `edf` below the unconstrained fit's.
+
+### R2. Tests for parametric terms
+
+mgcv's `summary.gam` and `anova.gam` report a Wald test per parametric term (all levels of a factor together), with `Vp` and, when the scale is estimated, an F reference distribution with `n - edf` residual degrees of freedom. glum already has `wald_test(terms=...)` and `term_names_`, so this is a thin layer, either a `parametric_table()` or one `summary()` returning both tables. Also decide whether `coef_table` should use t rather than normal reference distributions when the scale is estimated, as mgcv does. Fixtures: add `p.table` and `pTerms.table` to `generate.R`, with a case that has a numeric linear term and a factor.
+
+### R3. Shared smoothing parameters (`id`)
+
+`s(x1, id=1) + s(x2, id=1)` and, more commonly, `s(x, by=g, id=1)` give several smooths one smoothing parameter, which is how mgcv fits many similar curves without one smoothing parameter per curve. Implementation: a map from penalties to parameters (many to one) used by `total_penalty`, the REML gradient (sum the terms of the members) and the EFS update (sum numerators and denominators). mgcv also gives the members the same basis, with knots from the pooled covariate values, which needs the transforms of one `id` group to share state. Fixture: `s(x1, by=g2, id=1)`.
+
+### R4. Test coverage and API review
+
+- A fixture for random slopes (`s(g, x, bs="re")`), which work but are not compared with mgcv.
+- Tests with polars data frames (they work in a manual check), weights with `te()`, `by` with a numeric variable, and `smoothing="fixed"` with `te()` given per-margin smoothing parameters.
+- Settle the public surface before removing the experimental label: whether to export `SmoothTerm`, the names of `sp_`, `edf_`, `smooth_table()` and `partial_effect()`, and the default basis (`ps`, while mgcv uses `tp`).
+- sklearn's `check_estimator` cannot run, because the estimator needs a data frame and a formula. Document this rather than work around it.
+
+### R5. Smoothing parameter uncertainty and corrected AIC
+
+`Vp` conditions on the estimated smoothing parameters. Wood, Pya and Säfken (2016) add the uncertainty of `rho = log(sp)`: `Vc = Vp + J V_rho J' + V''`, where `J = d b / d rho` has columns `-sp_j H^{-1} S_j b` (already computed in the REML gradient), `V_rho` is the inverse Hessian of the REML criterion in `rho` (by finite differences of the analytic gradient, one inner fit per smoothing parameter), and `V''` accounts for the dependence of the Cholesky factor of `H` on `rho`. Port mgcv's `vcorr` for that last term to match exactly; the `reml_newton` fixtures already contain `Vc`. From `Vc` follow `edf2` and mgcv's corrected AIC (Wood, Pya and Säfken 2016, section 5), which replaces the current edf-based AIC. Offer `unconditional=True` in `covariance_matrix` and `partial_effect`, as mgcv's `predict` and `plot` do. This matters most for smooths close to their null space, where `Vp` gives bands that are too narrow.
+
+### R6. `ti()` and `t2()`
+
+`ti(x, z)` is the interaction part of a tensor product, for models like `s(x) + s(z) + ti(x, z)`. It applies the sum-to-zero constraint to each margin before forming the Kronecker product, and adds no overall constraint (mgcv's `mc` argument). This is a small change to the `te()` transform. Fixture: `s(x1) + s(x2) + ti(x1, x2)`. `t2()` (Wood, Scheipl and Faraway 2013) builds tensor products with non-overlapping penalties, which mainly matters for mixed-model software, so it has lower priority.
+
+### R7. Thin plate regression splines
+
+mgcv's default basis (`bs="tp"`) is the truncated eigen-decomposition of the thin plate spline kernel at the unique covariate values (Wood 2003). It is isotropic in several covariates (`s(x, z)`), which `te()` is not, and needs no knot placement. The construction: kernel matrix `E` (n_u by n_u for n_u unique points), polynomial null space `T`, the leading `k` eigenvectors of `E` via a partial eigensolver, then the constraint `T' delta = 0`; the penalty is diagonal in that basis. Prediction keeps the knots (the unique points) and the transformation in the transform state. mgcv uses a random subsample of 2000 knots when there are more unique points, drawn with R's random number generator, so glum can only match mgcv exactly for at most 2000 unique points; for more, it should use its own subsample and document it. Eigenvector signs change the coefficients but not the fits. The shrinkage variants `ts` and `cs` (a small penalty on the null space) are cheap to add afterwards.
+
+### R8. ML, GCV and UBRE
+
+- `smoothing="ml"`: maximum likelihood (Laplace approximation) instead of REML. Unlike REML, it does not integrate out the unpenalized coefficients, so ML scores can be compared across models with different parametric terms, for likelihood ratio tests. It changes the determinant terms of the criterion (Wood 2011, section 2), and the existing gradient and optimizer carry over.
+- `smoothing="gcv"` and `"ubre"`: `n D / (n - gamma tau)^2` and `D / n - phi + 2 gamma phi tau / n` with `tau` the total edf and mgcv's `gamma` factor (values above 1 give smoother fits). The gradient needs `d tau / d rho_j = -sp_j tr(H^{-1} S_j H^{-1} F)` plus weight-derivative terms for non-Gaussian families. These criteria are mainly for parity with older analyses; REML is the better default (Wood 2011).
+
+Fixtures: add `method = "ML"` and `method = "GCV.Cp"` fits to `generate.R`.
+
+### R9. Large data
+
+Today a Poisson fit with 1 million rows, three smooths and a 50-level random effect (87 coefficients) takes 4.9 seconds with `optimizer="efs"` and 7.6 seconds with the default, at 1.5 GB peak memory. Each REML evaluation costs one inner fit, one or two `O(n p^2)` sandwich products (two for non-canonical links), `p` matrix-vector products for the leverages and `O(p^3)` dense linear algebra. Roughly in order of value:
+
+1. **Large random effects.** A random effect with thousands of levels makes `H` dense and large, and the `O(p^3)` steps dominate. Its block of `H` is diagonal, so the Schur complement gives `log|H|`, the traces and the diagonal of `H^{-1}` at the cost of the other coefficients only. This is item 9 of `PLAN.md` (exact elimination of categorical blocks). The leverage computation should also use a Cholesky factor instead of an eigen-decomposition when `p` is large.
+2. **Cheaper outer iterations.** Looser inner tolerances while the smoothing parameters are far from converged, and fewer full evaluations in the L-BFGS line search. mgcv's performance iteration (one smoothing parameter update per IRLS step on the working model) is much faster but can fail to converge, so at most an option.
+3. **Discretization** (Wood et al. 2017). Bin each smooth covariate to a few hundred values, so that a smooth's columns are a small dense basis indexed by bin. Cross products then reduce to weighted bin-by-bin counts, which tabmat already computes for categorical matrices, times small dense matrices. This needs a new tabmat matrix type and is the key to `bam(discrete = TRUE)` speeds. It approximates the covariates, so it should be opt-in.
+4. **Stochastic traces.** For `p` in the tens of thousands, Hutchinson's estimator with conjugate gradient solves replaces `H^{-1}`, together with a matrix-free inner solver (item 3 of `PLAN.md`).
+
+Benchmark against mgcv's `gam` and `bam(discrete = TRUE)` and pyGAM before starting on 3 or 4.
+
+### R10. L1 penalties together with smooths
+
+Smooths and an L1 penalty on parametric columns cannot be combined today. The Laplace approximation behind REML is not defined for coefficients set exactly to zero. Options:
+
+1. Choose `alpha` by cross-validation and estimate the smoothing parameters by REML at each `alpha`, in a `GeneralizedAdditiveRegressorCV`. Expensive but well-defined.
+2. Alternate between an L1 fit for given smoothing parameters and REML updates conditional on the active set (the nonzero coefficients). Cheaper, but the criterion jumps when the active set changes.
+3. gamsel-style selection of whole smooths needs group penalties, which glum does not have; `select=True` already shrinks whole smooths to zero through REML.
+
+Option 1 is the safest first step. This is open question 4 below.
+
+### R11. Smaller items
+
+- **Extended families:** estimate the negative binomial `theta` and the Tweedie power with the smoothing parameters (mgcv's `nb()` and `tw()`), as extra parameters of the outer optimizer.
+- **Ridge on parametric columns:** estimate `alpha` by REML like a smoothing parameter (mgcv's `paraPen`) instead of fixing it.
+- **Diagnostics:** mgcv's basis dimension check (`k.check`) and `concurvity()`.
+- **Conveniences:** a helper that evaluates `partial_effect` on a grid over a covariate's range, and partial effects for parametric terms. Plotting stays with the user, since glum has no plotting dependency.
 
 ## Validation
 
