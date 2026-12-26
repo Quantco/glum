@@ -638,3 +638,43 @@ def test_logdet_weighted_sum_is_accurate_for_disparate_weights(scales):
     expected = np.sum(np.log(weights[0] * a[:, None] + weights[1] * b[None, :]))
     result = _logdet_weighted_sum(matrices, weights)
     np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-10)
+
+
+@pytest.mark.parametrize("intercept", [True, False])
+@pytest.mark.parametrize("drop_first", [True, False])
+def test_row_quadratic_forms_match_dense_computation(intercept, drop_first):
+    # x_i' A x_i for a split matrix with dense, sparse and categorical parts,
+    # including missing levels, against the expanded dense matrix.
+    import scipy.sparse as sps
+    import tabmat as tm
+
+    from glum._gam import _row_quadratic_forms
+
+    rng = np.random.default_rng(4)
+    n = 50
+    codes = rng.integers(0, 4, size=n)
+    codes[:5] = -1
+    categories = pd.Categorical.from_codes(codes, categories=list("abcd"))
+    X = tm.SplitMatrix(
+        [
+            tm.DenseMatrix(rng.normal(size=(n, 3))),
+            tm.CategoricalMatrix(
+                categories, drop_first=drop_first, cat_missing_method="zero"
+            ),
+            tm.SparseMatrix(
+                sps.random(n, 2, density=0.3, format="csc", random_state=1)
+            ),
+            tm.CategoricalMatrix(
+                rng.choice(list("xyz"), size=n), drop_first=drop_first
+            ),
+        ]
+    )
+    expanded = X.toarray()
+    if intercept:
+        expanded = np.column_stack([np.ones(n), expanded])
+    B = rng.normal(size=(expanded.shape[1],) * 2)
+    A = B + B.T
+    expected = np.einsum("ij,jk,ik->i", expanded, A, expanded)
+    np.testing.assert_allclose(
+        _row_quadratic_forms(X, A, intercept), expected, atol=1e-12
+    )

@@ -1169,16 +1169,17 @@ class _GamProblem:
         if not self.gaussian_identity:
             # log|H| also depends on rho_j through the weights, which change
             # with the coefficients: d H / d rho_j includes X' diag(c_j) X with
-            # c_j = dW/deta * X d_coef_j, which adds tr(H^{-1} X' diag(c_j) X) / 2.
+            # c_j = dW/deta * X d_coef_j, which adds tr(H^{-1} X' diag(c_j) X) / 2
+            # = sum_i c_ij h_i / 2, with the leverages h_i = x_i' H^{-1} x_i.
             weight_change = self.weight_derivative(state)[:, None] * (
                 self.design_matmat(d_coef)
             )
-            for j in range(len(sp)):
-                dH = _safe_sandwich_dot(
-                    self.X, weight_change[:, j], intercept=self.fit_intercept
-                )
-                grad[j] += 0.5 * np.sum(H_inv * dH)
+            grad += 0.5 * (weight_change.T @ self.leverages(H_inv))
         return grad
+
+    def leverages(self, A: np.ndarray) -> np.ndarray:
+        # diag([1, X] A [1, X]') (or diag(X A X') without an intercept).
+        return _row_quadratic_forms(self.X, A, self.fit_intercept)
 
     def observed_weights(self, eta: np.ndarray) -> np.ndarray:
         # Weights of the observed information: the Fisher weights minus a
@@ -1492,6 +1493,85 @@ def _matmat(X, V: np.ndarray) -> np.ndarray:
         codes = np.where(codes < 0, V.shape[0], codes)
         return np.vstack([V, np.zeros((1, V.shape[1]))])[codes]
     return np.asarray(X.matvec(np.ascontiguousarray(V))).reshape(X.shape[0], -1)
+
+
+def _row_quadratic_forms(X, A: np.ndarray, intercept: bool) -> np.ndarray:
+    """Return `x_i' A x_i` for the rows `x_i` of `[1, X]` (or `X`) and a symmetric A.
+
+    One-hot (categorical) parts of X are not expanded: their contributions are
+    entries of A, and of the product of the other columns with A, at the level
+    of each row. The rows are processed in chunks to bound the memory.
+    """
+    offset = int(intercept)
+    if isinstance(X, tm.SplitMatrix):
+        parts = list(zip(X.matrices, X.indices))
+    else:
+        parts = [(X, np.arange(X.shape[1]))]
+    dense, categorical = [], []
+    for matrix, columns in parts:
+        columns = np.asarray(columns, dtype=np.intp) + offset
+        if isinstance(matrix, tm.CategoricalMatrix):
+            # A dropped first level and missing values (code -1) have no column.
+            codes = matrix.indices - 1 if matrix.drop_first else matrix.indices
+            categorical.append((columns, codes))
+        elif isinstance(matrix, tm.DenseMatrix):
+            # The underlying array, whose row slices are views.
+            dense.append((columns, np.asarray(matrix.toarray())))
+        else:
+            dense.append((columns, matrix))
+    # Order the columns of A as [intercept, dense columns, one-hot columns], so
+    # that the product with the dense columns is a contiguous block.
+    dense_columns = np.concatenate(
+        [np.zeros(offset, dtype=np.intp)] + [columns for columns, _ in dense]
+    )
+    order = np.concatenate([dense_columns] + [columns for columns, _ in categorical])
+    position = np.empty(A.shape[0], dtype=np.intp)
+    position[order] = np.arange(len(order))
+    A_rows = A[np.ix_(dense_columns, order)]
+    n = X.shape[0]
+    chunk = max(1, (1 << 25) // (8 * A.shape[0]))
+    out = np.empty(n)
+    for start in range(0, n, chunk):
+        stop = min(start + chunk, n)
+        rows = np.arange(stop - start)
+        # Y = D A[dense columns] for the dense columns D of the chunk, including
+        # the intercept as a column of ones. Row slices of dense arrays are
+        # views, which matrix products accept without copying.
+        blocks = []
+        first = offset
+        for _, matrix in dense:
+            if isinstance(matrix, np.ndarray):
+                block = matrix[start:stop]
+            else:
+                block = np.asarray(matrix[start:stop].toarray())
+            blocks.append((first, block))
+            first += block.shape[1]
+        if blocks:
+            first, block = blocks[0]
+            Y = block @ A_rows[first : first + block.shape[1]]
+            for first, block in blocks[1:]:
+                Y += block @ A_rows[first : first + block.shape[1]]
+        else:
+            Y = np.zeros((stop - start, len(order)))
+        if offset:
+            Y += A_rows[0]
+        h = Y[:, 0].copy() if offset else np.zeros(stop - start)
+        for first, block in blocks:
+            h += np.einsum("ij,ij->i", Y[:, first : first + block.shape[1]], block)
+        levels = []
+        for columns, codes in categorical:
+            code = codes[start:stop]
+            valid = code >= 0
+            column = columns[np.where(valid, code, 0)]
+            levels.append((column, valid))
+            h += 2 * np.where(valid, Y[rows, position[column]], 0.0)
+        for k, (column_k, valid_k) in enumerate(levels):
+            for m, (column_m, valid_m) in enumerate(levels[k:], start=k):
+                both = valid_k & valid_m
+                weight = 1.0 if m == k else 2.0
+                h += weight * np.where(both, A[column_k, column_m], 0.0)
+        out[start:stop] = h
+    return out
 
 
 class _LogLikelihood:
