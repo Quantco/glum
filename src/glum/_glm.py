@@ -57,6 +57,7 @@ from ._typing import (
     WaldTestResult,
 )
 from ._utils import (
+    _one_over_var_inf_to_val,
     add_missing_categories,
     align_df_categories,
     expand_categorical_penalties,
@@ -1456,6 +1457,43 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
 
         return np.sqrt(covariance_matrix.diagonal())
 
+    def _store_penalty(self, P2_standardized, alpha, l1_ratio) -> None:
+        # Keep the L2 penalty of the final fit, in the units of the
+        # standardized predictors, for penalized covariance matrices.
+        self._penalty_P2 = P2_standardized
+        self._penalty_alpha = 0.0 if alpha is None else float(alpha)
+        self._penalty_l1_ratio = float(l1_ratio)
+
+    def _covariance_penalty(self) -> Optional[np.ndarray]:
+        """Dense L2 penalty `alpha * P2` on the original scale (intercept first).
+
+        Returns `None` for an unpenalized model.
+        """
+        if not hasattr(self, "_penalty_P2"):
+            raise ValueError(
+                "penalized=True needs a model fitted with this version of glum."
+            )
+        alpha = self._penalty_alpha
+        if alpha == 0:
+            return None
+        if self._penalty_l1_ratio > 0:
+            raise NotImplementedError(
+                "penalized=True only supports L2 penalties (l1_ratio=0)."
+            )
+        P2 = self._penalty_P2
+        n = len(self.coef_)
+        if sparse.issparse(P2):
+            P2 = P2.toarray()
+        P2 = np.diag(P2) if np.ndim(P2) == 1 else np.asarray(P2)
+        if getattr(self, "col_stds_", None) is not None:
+            # The solver penalizes standardized coefficients; undo the scaling.
+            stds = 1 / _one_over_var_inf_to_val(self.col_stds_, 1.0)
+            P2 = stds[:, None] * P2 * stds[None, :]
+        offset = int(self.fit_intercept)
+        penalty = np.zeros((n + offset, n + offset))
+        penalty[offset:, offset:] = alpha * (P2 + P2.T) / 2
+        return penalty
+
     def covariance_matrix(
         self,
         X=None,
@@ -1471,6 +1509,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         store_covariance_matrix=False,
         skip_checks=False,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
+        penalized: Optional[bool] = None,
     ):
         """Calculate the covariance matrix for generalized linear models.
 
@@ -1523,6 +1562,19 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             mapping from variable names to values is expected. By default,
             no context is added. Set `context=0` to make the calling scope
             available.
+
+        penalized : boolean, optional, default=None
+            Whether to account for an L2 (ridge) penalty. If `True`, the
+            covariance matrix is the Bayesian posterior covariance
+            $\\phi (F + S)^{-1}$ of a penalized model, where $F$ is the Fisher
+            information without the dispersion and
+            $S = \\alpha \\sum_i s_i P_2$ (Wood, 2017). The dispersion is
+            estimated with the effective degrees of freedom
+            $\\operatorname{tr}((F + S)^{-1} F)$ in place of the number of
+            coefficients, and robust and clustered estimates use
+            $(F + S)^{-1}$ as the bread. Only pure L2 penalties
+            (`l1_ratio=0`) are supported. The default, `None`, ignores the
+            penalty and warns if the model is penalized.
 
         Notes
         -----
@@ -1577,7 +1629,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
         else:
             _expected_information = expected_information
 
-        if (
+        if not penalized and (
             (
                 hasattr(self, "alpha")
                 and isinstance(self.alpha, (int, float))
@@ -1589,8 +1641,10 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
             warnings.warn(
                 "Covariance matrix estimation assumes that the model is not "
                 "penalized. You are estimating a penalized model. The covariance "
-                "matrix will be incorrect."
+                "matrix will be incorrect. Pass penalized=True to account for an "
+                "L2 penalty."
             )
+        penalty = self._covariance_penalty() if penalized else None
 
         cannot_estimate_cov = (y is None) and not hasattr(self, "y_model_spec_")
         cannot_estimate_cov |= X is None
@@ -1623,6 +1677,7 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                     or robust is not None
                     or clusters is not None
                     or expected_information is not None
+                    or penalized is not None
                 ):
                     raise ValueError(
                         "Cannot reestimate the covariance matrix with different "
@@ -1665,6 +1720,25 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
 
         mu = self.predict(X, offset=offset) if mu is None else np.asanyarray(mu)
 
+        # Number of parameters for the dispersion and the finite-sample
+        # corrections: the effective degrees of freedom of a penalized model.
+        n_params: float = X.shape[1] + self.fit_intercept
+        if penalty is not None:
+            fisher_unscaled = safe_toarray(
+                self._family_instance._fisher_information(
+                    self._link_instance,
+                    X,
+                    y,
+                    mu,
+                    sample_weight,
+                    1.0,
+                    self.fit_intercept,
+                )
+            )
+            penalty = sum_weights * penalty
+            penalized_inverse = linalg.inv(fisher_unscaled + penalty)
+            n_params = float(np.sum(penalized_inverse * fisher_unscaled.T))
+
         if dispersion is None:
             # sample_weight here need to be non-normalized to count the number
             # of observations.
@@ -1672,11 +1746,11 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                 y,
                 mu,
                 sample_weight=sample_weight,
-                ddof=X.shape[1] + self.fit_intercept,
+                ddof=n_params,
                 method="pearson",
             )
 
-        if (
+        if penalty is None and (
             np.linalg.cond(safe_toarray(X.sandwich(np.ones(X.shape[0]))))
             > 1 / sys.float_info.epsilon**2
         ):
@@ -1707,21 +1781,24 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
                 dispersion,
                 self.fit_intercept,
             )
+            if penalty is not None:
+                oim = safe_toarray(oim) + penalty / dispersion
             if clusters is not None:
                 n_groups = len(np.unique(clusters))
                 grouped_gradient = _group_sum(clusters, gradient)
                 inner_part = grouped_gradient.T @ grouped_gradient
                 correction = (n_groups / (n_groups - 1)) * (
-                    (sum_weights - 1)
-                    / (sum_weights - self.n_features_in_ - int(self.fit_intercept))
+                    (sum_weights - 1) / (sum_weights - n_params)
                 )
             else:
                 inner_part = gradient.sandwich(np.ones_like(y, dtype=X.dtype))
-                correction = sum_weights / (
-                    sum_weights - self.n_features_in_ - int(self.fit_intercept)
-                )
+                correction = sum_weights / (sum_weights - n_params)
             vcov = linalg.solve(oim, linalg.solve(oim, safe_toarray(inner_part)).T)
             vcov *= correction
+        elif penalty is not None:
+            # Bayesian posterior covariance, as in mgcv (no finite-sample
+            # correction).
+            vcov = dispersion * penalized_inverse
         else:
             fisher = self._family_instance._fisher_information(
                 self._link_instance,
@@ -2920,6 +2997,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
                         "`alpha` is set. Ignoring `min_alpha` and `min_alpha_ratio`."
                     )
 
+            self._store_penalty(P2_no_alpha, self._alphas[-1], self.l1_ratio)
             coef = self._solve_regularization_path(
                 X=X,
                 y=y,
@@ -2962,6 +3040,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
                     "with L1 penalties, which are included with "
                     f"(alpha={_alpha}) and (l1_ratio={self.l1_ratio})."
                 )
+            self._store_penalty(P2_no_alpha, _alpha, self.l1_ratio)
             coef = self._solve(
                 X=X,
                 y=y,
@@ -3407,7 +3486,10 @@ def _group_sum(groups: np.ndarray, data: tm.MatrixBase):
     """Sum over groups."""
     ngroups = len(np.unique(groups))
     out = np.empty((ngroups, data.shape[1]))
-    eye_n = sps.eye(ngroups, format="csc")[:, groups]
+    # The columns of the identity matrix at the groups. Built directly, as
+    # sps.eye is deprecated.
+    n = len(groups)
+    eye_n = sps.csc_array((np.ones(n), (groups, np.arange(n))), shape=(ngroups, n))
     for i in range(data.shape[1]):
         out[:, i] = safe_toarray(eye_n @ data.getcol(i).unpack()).ravel()
     return out

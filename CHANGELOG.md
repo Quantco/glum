@@ -10,12 +10,19 @@ https://semver.org/spec/v2.0.0.html. The most important bits are:
 
 ## Unreleased
 
+**New features:**
+
+- Added [`GeneralizedAdditiveRegressor`][glum.GeneralizedAdditiveRegressor] for generalized additive models (experimental). Smooth terms are declared in the formula with `s()` (P-splines, cubic regression splines, cyclic splines, random effects, factor and numeric `by` variables, `select=True`) and `te()` (tensor products). Smoothing parameters are estimated by REML with extended Fellner-Schall updates refined by L-BFGS-B. Bases, penalties and the smoothing parameter scale follow R's mgcv, and fits, covariance matrices, effective degrees of freedom and smooth term p-values agree with mgcv's. The estimator provides [`partial_effect`][glum.GeneralizedAdditiveRegressor.partial_effect] for term-wise effects with confidence bands and [`smooth_table`][glum.GeneralizedAdditiveRegressor.smooth_table] for mgcv's smooth term summary, and supports monotonic constraints on P-spline smooths. Models whose terms overlap, such as `s(x) + te(x, z)`, are made identifiable by deleting columns of the term with the most covariates. For large data sets, `optimizer='perf'` estimates the smoothing parameters by performance iteration, as mgcv's `bam` does. See the new tutorial on generalized additive models.
+- Added [`basis_and_penalty`][glum.basis_and_penalty], which returns the basis and penalty matrix of a smooth for use as features and `P2` in [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+- Added `penalized=True` to [`covariance_matrix`][glum.GeneralizedLinearRegressor.covariance_matrix] for models with an L2 penalty. It returns the Bayesian posterior covariance matrix, estimates the dispersion with the effective degrees of freedom, and uses the penalized Hessian in robust and clustered estimates. The default still ignores the penalty, with a warning that now mentions the new option.
+
 **Bug fix:**
 
 - Fixed [`wald_test`][glum.GeneralizedLinearRegressor.wald_test] raising an `IndexError` when called with `R` but without `r`. The right-hand side now defaults to zero, as documented.
 - Fixed the check that `P2` is positive semi-definite rejecting valid matrices, such as graph Laplacians, whose smallest eigenvalue is zero. The tolerance for eigenvalues that are negative due to rounding errors now scales with the size and magnitude of `P2`. Also fixed the check crashing for sparse `P2` matrices with 2000 or more rows.
 - Fixed the line search of the IRLS solvers rejecting good steps near the optimum of L1-penalized or bounded problems. When the change in the objective was too small to measure, it compared the L1 norm of the gradient, which does not vanish at the optimum of such problems. It now compares the minimum-norm subgradient, the quantity the convergence check uses.
 - Fixed the `closed-form` solver returning huge coefficients and wrong predictions for rank-deficient problems that are not exactly singular, e.g. a constant column next to the intercept. It now falls back to the minimum-norm least squares solution whenever the system is ill-conditioned, as documented, not only when it is exactly singular. This surfaced with tabmat 4.3.2, which computes the sandwich product more accurately.
+- Fixed the line search of the IRLS solvers warning that it failed near the optimum of problems with a large non-diagonal `P2`. Rounding errors in the L2 penalty term are now taken into account when deciding whether the objective still changes.
 
 **Other changes:**
 

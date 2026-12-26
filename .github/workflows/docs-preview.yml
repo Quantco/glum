@@ -3,10 +3,12 @@ name: Docs preview
 # description. The link says "building" until ReadTheDocs has finished building
 # the docs for the latest commit and is updated on every push.
 on:
-  # pull_request_target is needed to get a token that can edit the description of
-  # pull requests from forks. This workflow never checks out or runs code from the
-  # pull request.
-  pull_request_target:
+  # pull_request_target, which would also give pull requests from forks a token
+  # that can edit their description, is blocked for this repository. With
+  # pull_request, the token can only write for pull requests from branches of this
+  # repository that were not triggered by Dependabot, so the job skips the others.
+  # This workflow never checks out or runs code from the pull request.
+  pull_request:
     types: [opened, reopened, synchronize]
 
 permissions:
@@ -20,6 +22,9 @@ concurrency:
 jobs:
   docs-preview:
     name: Docs preview link
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

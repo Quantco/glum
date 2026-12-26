@@ -5,4 +5,4 @@
 - [Regularization with King County Housing Sales](regularization_housing_data/regularization_housing.md)
 - [Formula interface](formula_interface/formula_interface.md)
 - [Cox Proportional Hazards Model](cox_model/cox_model.md)
-- [Fitting Penalized Splines](penalized_splines/penalized_splines.md)
+- [Generalized Additive Models](generalized_additive_models/generalized_additive_models.md)

@@ -1012,6 +1012,16 @@ def _make_coef_P2(intercept_offset, P2, coef):
     return out
 
 
+def _penalty_magnitude(intercept_offset, P2, coef) -> float:
+    # The sum of the absolute values of the terms of `coef' P2 coef / 2`, which
+    # bounds its rounding error relative to machine precision. A diagonal P2
+    # has no cancellation, so its terms are bounded by the loss itself.
+    if P2.ndim == 1:
+        return 0.0
+    C = np.abs(coef[intercept_offset:])
+    return 0.5 * float(C @ (abs(P2) @ C))
+
+
 def identify_active_set(state: IRLSState, data: IRLSData):
     """
     Find the coefficients in the active set for this iteration.
@@ -1079,6 +1089,16 @@ def line_search(state: IRLSState, data: IRLSData, d: np.ndarray):
     # out of the inner loop improve performance a lot!
     X_dot_d = _safe_lin_pred(data.X, d)
 
+    # Changes in the loss below `tiny_loss` are rounding noise. Besides the
+    # rounding of the loss itself, this includes that of the L2 penalty term:
+    # with a non-diagonal P2, `coef' P2 coef` can be much smaller than the terms
+    # it sums, e.g. if a large penalty acts on coefficients that lie almost in
+    # its null space.
+    tiny_loss = eps * (
+        np.abs(state.obj_val)  # type: ignore
+        + _penalty_magnitude(data.intercept_offset, data.P2, state.coef)
+    )
+
     # Try progressively shorter line search steps.
     # variables suffixed with wd are for the new coefficient values
     factor = 1.0
@@ -1094,7 +1114,6 @@ def line_search(state: IRLSState, data: IRLSData, d: np.ndarray):
         if mu_wd.max() < state.large_number and loss_improvement <= factor * bound:
             break
         # 2. Deal with relative loss differences around machine precision.
-        tiny_loss = np.abs(state.obj_val * eps)  # type: ignore
         if np.abs(loss_improvement) <= tiny_loss:
             # 2.1 Check the L1 norm of the minimum norm subgradient (the
             # convergence criterion) as alternative condition. With an L1
