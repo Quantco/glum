@@ -97,6 +97,15 @@ Smooth terms go into the model formula, next to any ordinary terms:
 - `s(age, k=20)` is a smooth function of age built from 20 basis functions. The default basis is a P-spline (Eilers and Marx, 1996). `k` is an upper limit on the complexity of the curve rather than a tuning parameter: choose it large enough for the shape you expect, and the penalty takes care of the rest.
 - `s(season, bs='cc')` is a cyclic smooth, whose value and slope are the same at both ends of the range, so that December 31 joins smoothly with January 1.
 - `s(region, bs='re')` is a random effect: one coefficient per region, all shrunk towards zero by a penalty. This is the smooth counterpart of a categorical variable, and it is useful when a factor has many levels or some levels have little data.
+- `te(latitude, longitude)` is a joint smooth of two covariates. It learns a two-dimensional surface, such as a geographic claim-rate pattern, rather than assuming that latitude and longitude affect the outcome separately.
+
+For example, if the policy data also contains geographic coordinates, the location pattern can be added to the model as
+
+```python
+formula = "claims ~ s(age, k=20) + te(latitude, longitude) + s(region, bs='re')"
+```
+
+This replaces separate effects for latitude and longitude with one smooth surface that can capture local geographic interactions.
 
 The claim count of a policy grows with its exposure, so we model the claim rate per year of exposure with a Poisson model and the logarithm of the exposure as an offset, as for a GLM.
 
@@ -156,7 +165,7 @@ age
 
 Since the model uses a log link, the effects are on the log scale, and their exponential is a multiplicative factor on the claim rate. An 18-year-old driver has a claim rate about 1.58 times that of a driver with an average age effect, and a 50-year-old about 0.85 times, with the season and region held fixed. `lower` and `upper` are pointwise 95% confidence intervals. They contain the truth everywhere except at age 18, where the truth rises steeply at the edge of the data: the penalty flattens such peaks a little. This is the "on average" coverage mentioned above.
 
-A plot over the whole range tells the story better. We keep the plotting code in a small helper module, [`plotting.py`](https://github.com/Quantco/glum/blob/main/docs/tutorials/penalized_splines/plotting.py), that calls `partial_effect` on a fine grid and draws the estimate with a 95% band:
+A plot over the whole range tells the story better. We keep the plotting code in a small helper module, [`plotting.py`](https://github.com/Quantco/glum/blob/main/docs/tutorials/generalized_additive_models/plotting.py), that calls `partial_effect` on a fine grid and draws the estimate with a 95% band:
 
 ```python
 from plotting import plot_region_effects, plot_reml_profile, plot_smooth_effects
@@ -173,7 +182,7 @@ plot_smooth_effects(
 )
 ```
 
-![png](penalized_splines_files/output_0.png)
+![png](generalized_additive_models_files/output_0.png)
 
 The blue lines are the estimates, the shaded areas the 95% bands and the dashed lines the true effects. Both smooths recover the true shapes, including the bump around age 75. The bands are widest at the youngest and oldest ages, where there are fewer neighboring observations to inform the curve. The seasonal smooth ends at the same value it starts with, as a cyclic smooth should.
 
@@ -199,7 +208,7 @@ For a Poisson model, the dispersion `scale_` is 1. The estimate of 0.34 is close
 plot_region_effects(model, reference, region_effect)
 ```
 
-![png](penalized_splines_files/output_1.png)
+![png](generalized_additive_models_files/output_1.png)
 
 The blue dots are the estimated region effects with 95% intervals, sorted from lowest to highest, and the hollow diamonds are the true effects. All twelve intervals contain the truth. The penalty pulls each estimate towards zero, the more so the less data a region has. This is the same idea as credibility weighting in insurance pricing: a small region's estimate borrows strength from the others. Here, each region has about 1,700 policies, so the shrinkage is small, which is why the edf of 10.3 is close to the 12 coefficients.
 
@@ -232,7 +241,7 @@ contrasts = [
 plot_reml_profile(sp_grid, scores, contrasts, df, reference, true_age_effect)
 ```
 
-![png](penalized_splines_files/output_2.png)
+![png](generalized_additive_models_files/output_2.png)
 
 The left panel shows the REML criterion against the smoothing parameter of the age smooth, on a log scale, and the right panel the age effect for three of the smoothing parameters:
 
