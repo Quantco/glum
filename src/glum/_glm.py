@@ -1000,6 +1000,9 @@ class GeneralizedLinearRegressorBase(skl.base.RegressorMixin, skl.base.BaseEstim
 
         sample_weight = check_weights(sample_weight, X.shape[0], X.dtype)
 
+        if mu.ndim == 2:
+            # One column per alpha: scale each row by its sample weight.
+            return mu * sample_weight[:, np.newaxis]
         return mu * sample_weight
 
     def coef_table(
