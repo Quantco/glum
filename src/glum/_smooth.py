@@ -9,7 +9,7 @@ natural and cyclic cubic regression splines and tensor products of them
 conventions are checked against mgcv's output.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
@@ -19,12 +19,20 @@ import pandas as pd
 from formulaic.materializers.types import FactorValues
 from formulaic.transforms.cubic_spline import cubic_spline
 from formulaic.utils.stateful_transforms import stateful_transform
+from scipy import sparse
 from scipy.interpolate import BSpline
+from tabmat.formula import TabmatMaterializer
 
 # Marks the transform state of smooth terms in a formulaic model spec.
 SMOOTH_STATE_KEY = "__glum_smooth__"
 
 _SUPPORTED_BASES = ("ps", "cr", "cc", "re")
+
+# Bases are evaluated in chunks of this many rows, which fit into the CPU caches.
+_CHUNK_ROWS = 1 << 14
+
+# Whether formula transforms can return sparse columns to tabmat.
+_SPARSE_FACTORS = getattr(TabmatMaterializer, "SUPPORTS_SPARSE_FACTORS", False)
 
 
 @dataclass
@@ -100,6 +108,51 @@ def _categories(x) -> list:
     if isinstance(x, pd.Categorical):
         return list(x.categories)
     return list(pd.unique(pd.Series(np.asarray(x, dtype=object)).dropna()))
+
+
+def _level_codes(x, levels: Optional[list] = None) -> tuple[np.ndarray, list, list]:
+    """Encode a factor as integer codes.
+
+    Returns the codes of the values among `levels` (-1 for missing and unknown
+    values), the levels, and the values that are not among them. By default, the
+    levels are those that occur, in the order of the categories.
+    """
+    native = x.to_native() if isinstance(x, nw.Series) else x
+    if isinstance(native, pd.Series) and isinstance(native.dtype, pd.CategoricalDtype):
+        codes = native.cat.codes.to_numpy()
+        values = list(native.cat.categories)
+        nan_missing = bool((codes < 0).any())
+    else:
+        labels = _to_labels(x)
+        codes, uniques = pd.factorize(labels)
+        values = list(uniques)
+        # None marks a missing value, but NaN counts as an unknown level.
+        nan_missing = any(label is not None for label in labels[codes < 0])
+    occurs = np.bincount(codes[codes >= 0], minlength=len(values)) > 0
+    observed = {value for value, seen in zip(values, occurs) if seen}
+    if levels is None:
+        levels = [level for level in _categories(x) if level in observed]
+    position = {level: i for i, level in enumerate(levels)}
+    unknown = [value for value in observed if value not in position]
+    if nan_missing:
+        unknown.append(np.nan)
+    # The last entry is for the code -1.
+    lookup = np.array([position.get(value, -1) for value in values] + [-1])
+    return lookup[codes], levels, unknown
+
+
+def _level_columns(codes: np.ndarray, level: int, X: np.ndarray) -> list:
+    # The columns of X, set to zero in the rows of other levels. They are sparse
+    # if tabmat supports that: with many levels, almost all entries are zero.
+    if not _SPARSE_FACTORS:
+        indicator = (codes == level).astype(np.float64)
+        return [X[:, i] * indicator for i in range(X.shape[1])]
+    rows = np.flatnonzero(codes == level).astype(np.int32)
+    indptr = np.array([0, len(rows)], dtype=np.int32)
+    return [
+        sparse.csc_matrix((X[rows, i], rows, indptr), shape=(len(codes), 1))
+        for i in range(X.shape[1])
+    ]
 
 
 def _is_categorical(x) -> bool:
@@ -258,10 +311,63 @@ def _make_marginal(x: np.ndarray, bs: str, k: int, m) -> dict:
 
 
 def _marginal_basis(state: dict, x: np.ndarray) -> np.ndarray:
+    return _evaluate(_basis_rows(state, x), len(x))
+
+
+def _basis_rows(state: dict, x: np.ndarray) -> Callable[[slice], np.ndarray]:
+    """Return a function that evaluates the basis at a slice of `x`."""
+    XP = state.get("XP")
     unique, inverse = _unique_values(x)
     if inverse is None:
-        return _basis_at(state, x)
-    return _basis_at(state, unique)[inverse]
+
+        def rows(index: slice) -> np.ndarray:
+            basis = _basis_at(state, x[index])
+            return basis if XP is None else basis @ XP
+
+        return rows
+
+    table = _basis_at(state, unique)
+    if XP is not None:
+        table = table @ XP
+    return lambda index: table[inverse[index]]
+
+
+def _chunks(n: int) -> list[slice]:
+    # At least one chunk, so that empty data give a basis with zero rows.
+    return [
+        slice(start, min(start + _CHUNK_ROWS, n))
+        for start in range(0, max(n, 1), _CHUNK_ROWS)
+    ]
+
+
+def _evaluate(
+    rows: Callable[[slice], np.ndarray], n: int, Z: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """Evaluate a basis (times `Z`) for `n` rows as a column-major array.
+
+    This only needs memory for the result, and its columns are contiguous.
+    """
+    out = np.empty((0, 0))
+    for index in _chunks(n):
+        block = rows(index)
+        if Z is not None:
+            block = block @ Z
+        if index.start == 0:
+            out = np.empty((n, block.shape[1]), order="F")
+        out[index] = block
+    return out
+
+
+def _absorb(X: np.ndarray, Z: Optional[np.ndarray]) -> np.ndarray:
+    """Return `X @ Z` for a `Z` with at most as many columns as rows.
+
+    This overwrites `X`, to avoid having two bases in memory.
+    """
+    if Z is None:
+        return X
+    for index in _chunks(len(X)):
+        X[index, : Z.shape[1]] = X[index] @ Z
+    return X[:, : Z.shape[1]]
 
 
 def _basis_at(state: dict, x: np.ndarray) -> np.ndarray:
@@ -276,12 +382,24 @@ def _unique_values(x: np.ndarray) -> tuple[np.ndarray, Optional[np.ndarray]]:
     # evaluated at the distinct values only, which is much cheaper for large
     # data sets, where covariates repeat.
     x = np.asarray(x, dtype=np.float64)
-    if x.ndim != 1 or len(x) < 1000:
+    n = len(x)
+    if x.ndim != 1 or n < 1000 or _mostly_distinct(x):
         return x, None
     unique, inverse = np.unique(x, return_inverse=True)
     if len(unique) > len(x) // 2:
         return x, None
     return unique, inverse.reshape(-1)
+
+
+def _mostly_distinct(x: np.ndarray) -> bool:
+    # Whether a random sample suggests that more than half of the values are
+    # distinct, to avoid sorting large continuous covariates. If m values are drawn
+    # from u equally frequent ones, about m^2 / (2 u) of them are repetitions.
+    n, m = len(x), 10_000
+    if n < 10 * m:
+        return False
+    sample = x[np.unique(np.random.default_rng(0).integers(0, n, m))]
+    return len(sample) - len(np.unique(sample)) < len(sample) ** 2 / n
 
 
 def _marginal_penalty(state: dict) -> np.ndarray:
@@ -299,7 +417,10 @@ def _penalty_scale(X_raw: np.ndarray, S_raw: np.ndarray) -> float:
     # that smoothing parameters are comparable across terms (and with mgcv):
     # the 1-norm of the penalty over the squared infinity-norm of the
     # unconstrained basis.
-    return float(np.linalg.norm(S_raw, 1) / np.linalg.norm(X_raw, np.inf) ** 2)
+    row_norm = max(
+        np.linalg.norm(X_raw[index], np.inf) for index in _chunks(len(X_raw))
+    )
+    return float(np.linalg.norm(S_raw, 1) / row_norm**2)
 
 
 def _sum_to_zero(X_raw: np.ndarray, counts: Optional[np.ndarray] = None) -> np.ndarray:
@@ -423,10 +544,11 @@ def s(
     # Evaluate the basis at the distinct values of x only (all of them if
     # they barely repeat) and expand it at the end.
     unique, inverse = _unique_values(x)
+    X = None
     if SMOOTH_STATE_KEY not in _state:
         k_ = _default_k(bs, k, tensor=False)
         marginal = _make_marginal(x, bs, k_, m)
-        X_raw = _basis_at(marginal, unique)
+        X_raw = _evaluate(lambda index: _basis_at(marginal, unique[index]), len(unique))
         counts = (
             None if inverse is None else np.bincount(inverse, minlength=len(unique))
         )
@@ -456,13 +578,18 @@ def s(
             "sp": _check_sp(sp, len(penalties)),
         }
         _state[SMOOTH_STATE_KEY] = state
+        X = _absorb(X_raw, Z)
+        del X_raw
     state = _state[SMOOTH_STATE_KEY]
 
-    X = _basis_at(state["marginals"][0], unique)
-    if state["Z"] is not None:
-        X = X @ state["Z"]
+    if X is None:
+        marginal = state["marginals"][0]
+        X = _evaluate(
+            lambda index: _basis_at(marginal, unique[index]), len(unique), state["Z"]
+        )
     if inverse is not None:
-        X = X[inverse]
+        table = np.ascontiguousarray(X)
+        X = _evaluate(lambda index: table[inverse[index]], len(x))
     n_cols = X.shape[1]
 
     if state["by_kind"] is None:
@@ -471,20 +598,19 @@ def s(
         )
     if state["by_kind"] == "numeric":
         z = _to_numpy(by)
+        X *= z[:, None]
         return _factor_values(
-            _without_dropped({str(i + 1): X[:, i] * z for i in range(n_cols)}, state)
+            _without_dropped({str(i + 1): X[:, i] for i in range(n_cols)}, state)
         )
-    labels = _to_labels(by)
-    unknown = set(pd.unique(labels)) - set(state["by_levels"]) - {None}
+    codes, _, unknown = _level_codes(by, state["by_levels"])
     if unknown:
         raise ValueError(
             f"Unknown levels of the by variable: {sorted(map(str, unknown))}."
         )
     columns = {}
-    for level in state["by_levels"]:
-        indicator = (labels == level).astype(np.float64)
-        for i in range(n_cols):
-            columns[f"{level}.{i + 1}"] = X[:, i] * indicator
+    for j, level in enumerate(state["by_levels"]):
+        for i, column in enumerate(_level_columns(codes, j, X)):
+            columns[f"{level}.{i + 1}"] = column
     return _factor_values(_without_dropped(columns, state))
 
 
@@ -492,11 +618,13 @@ def _random_effect(data, by, sp, _state: dict):
     if by is not None:
         raise ValueError("by is not supported for bs='re'.")
     g = data[0]
-    if SMOOTH_STATE_KEY not in _state:
-        # The levels that occur, in the order of the categories: like for
-        # categorical terms, tabmat only encodes those.
-        observed = set(pd.unique(_to_labels(g))) - {None}
-        levels = [level for level in _categories(g) if level in observed]
+    # When fitting, the levels are those that occur, in the order of the
+    # categories: like for categorical terms, tabmat only encodes those.
+    fitted = _state.get(SMOOTH_STATE_KEY)
+    codes, levels, unknown = _level_codes(
+        g, None if fitted is None else fitted["levels"]
+    )
+    if fitted is None:
         n_cols = len(levels)
         if len(data) > 2:
             raise ValueError(
@@ -513,10 +641,6 @@ def _random_effect(data, by, sp, _state: dict):
             "sp": _check_sp(sp, 1),
             "Z": None,
         }
-    state = _state[SMOOTH_STATE_KEY]
-    levels = state["levels"]
-    labels = _to_labels(g)
-    unknown = set(pd.unique(labels)) - set(levels) - {None}
     if unknown:
         raise ValueError(
             f"Unknown levels in random effect: {sorted(map(str, unknown))}."
@@ -525,15 +649,15 @@ def _random_effect(data, by, sp, _state: dict):
         # A categorical column, which tabmat stores as a CategoricalMatrix.
         # spans_intercept=False keeps all levels when the materializer
         # ensures full rank: the penalty identifies the coefficients.
-        values = pd.Series(pd.Categorical(labels, categories=levels))
+        values = pd.Series(pd.Categorical.from_codes(codes, categories=levels))
         return FactorValues(
             nw.from_native(values, series_only=True),
             kind="categorical",
             spans_intercept=False,
         )
-    z = _to_numpy(data[1])
+    z = _to_numpy(data[1])[:, None]
     return _factor_values(
-        {str(level): (labels == level).astype(np.float64) * z for level in levels}
+        {str(level): _level_columns(codes, j, z)[0] for j, level in enumerate(levels)}
     )
 
 
@@ -571,6 +695,8 @@ def te(
     if d < 2:
         raise ValueError("te() needs at least two covariates; use s() for one.")
     xs = [_to_numpy(x) for x in data]
+    n = len(xs[0])
+    X = None
 
     if SMOOTH_STATE_KEY not in _state:
         ks = list(np.broadcast_to(np.atleast_1d(k if k is not None else -1), d))
@@ -584,8 +710,7 @@ def te(
         ]
         for mg, x in zip(marginals, xs):
             _reparameterize_marginal(mg, x)
-        bases = [_tensor_marginal_basis(mg, x) for mg, x in zip(marginals, xs)]
-        X_raw = _row_kronecker(bases)
+        X_raw = _evaluate(_tensor_rows(marginals, xs), n)
         marginal_penalties = []
         for mg in marginals:
             Sm = _marginal_penalty(mg)
@@ -594,7 +719,7 @@ def te(
             # Normalizing has no effect on the final (scaled) penalties, but
             # keeps the Kronecker products well scaled.
             marginal_penalties.append(Sm / np.linalg.eigvalsh(Sm).max())
-        sizes = [B.shape[1] for B in bases]
+        sizes = [Sm.shape[0] for Sm in marginal_penalties]
         S_raw = []
         for j, Sm in enumerate(marginal_penalties):
             factors = [np.eye(n) for n in sizes]
@@ -619,9 +744,11 @@ def te(
             "by_kind": None,
             "sp": _check_sp(sp, len(penalties)),
         }
+        X = _absorb(X_raw, Z)
+        del X_raw
     state = _state[SMOOTH_STATE_KEY]
-    bases = [_tensor_marginal_basis(mg, x) for mg, x in zip(state["marginals"], xs)]
-    X = _row_kronecker(bases) @ state["Z"]
+    if X is None:
+        X = _evaluate(_tensor_rows(state["marginals"], xs), n, state["Z"])
     return _factor_values(
         _without_dropped({str(i + 1): X[:, i] for i in range(X.shape[1])}, state)
     )
@@ -644,9 +771,12 @@ def _reparameterize_marginal(marginal: dict, x: np.ndarray) -> None:
     marginal["XP"] = np.linalg.inv(X_grid)
 
 
-def _tensor_marginal_basis(marginal: dict, x: np.ndarray) -> np.ndarray:
-    X = _marginal_basis(marginal, x)
-    return X if marginal.get("XP") is None else X @ marginal["XP"]
+def _tensor_rows(
+    marginals: Sequence[dict], xs: Sequence[np.ndarray]
+) -> Callable[[slice], np.ndarray]:
+    """Return a function that evaluates a tensor product basis at a slice of rows."""
+    rows = [_basis_rows(mg, x) for mg, x in zip(marginals, xs)]
+    return lambda index: _row_kronecker([r(index) for r in rows])
 
 
 def _row_kronecker(bases: Sequence[np.ndarray]) -> np.ndarray:

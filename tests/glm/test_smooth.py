@@ -234,3 +234,48 @@ def test_bases_from_distinct_values_match_direct_evaluation(formula, monkeypatch
         direct.model_spec.get_model_matrix(newdata, context=dict(SMOOTH_TRANSFORMS)),
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "s(x)",
+        "s(x, bs='cr')",
+        "te(x, z)",
+        "te(x, z, bs='ps')",
+        "s(x, by=g)",
+        "s(x, by=z)",
+    ],
+)
+def test_chunked_evaluation_matches_a_single_chunk(monkeypatch, formula):
+    # Also checks that predicting on the training data reproduces the design.
+    import tabmat as tm
+
+    from glum import _smooth as smooth
+
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame(rng.uniform(size=(500, 2)), columns=["x", "z"])
+    df["g"] = pd.Categorical(rng.choice(list("abcdefghijklmnop"), size=500))
+    context = smooth.SMOOTH_TRANSFORMS
+    whole = tm.from_formula(formula, df, context=context)
+    monkeypatch.setattr(smooth, "_CHUNK_ROWS", 64)
+    chunked = tm.from_formula(formula, df, context=context)
+    again = chunked.model_spec.get_model_matrix(df, context=context)
+    np.testing.assert_allclose(chunked.toarray(), whole.toarray(), atol=1e-12)
+    np.testing.assert_allclose(again.toarray(), whole.toarray(), atol=1e-12)
+
+
+@pytest.mark.parametrize("as_categorical", [True, False])
+def test_level_codes(as_categorical):
+    from glum._smooth import _level_codes
+
+    x = pd.Series(["b", "a", "b", "c"])
+    if as_categorical:
+        x = x.astype(pd.CategoricalDtype(["c", "unused", "b", "a"]))
+    codes, levels, unknown = _level_codes(x)
+    assert levels == (["c", "b", "a"] if as_categorical else ["b", "a", "c"])
+    assert [levels[c] for c in codes] == list(x)
+    assert unknown == []
+    codes, _, unknown = _level_codes(x, ["a", "b"])
+    np.testing.assert_array_equal(codes, [1, 0, 1, -1])
+    assert unknown == ["c"]
