@@ -1666,6 +1666,12 @@ def _row_quadratic_forms(X, A: np.ndarray, intercept: bool) -> np.ndarray:
     of each row. The rows are processed in chunks to bound the memory.
     """
     offset = int(intercept)
+    if hasattr(X, "row_quadratic_forms"):
+        # A faster kernel, in tabmat versions after 4.3.2.
+        out = X.row_quadratic_forms(A[offset:, offset:])
+        if intercept:
+            out += 2 * X.matvec(A[0, 1:]) + A[0, 0]
+        return out
     if isinstance(X, tm.SplitMatrix):
         parts = list(zip(X.matrices, X.indices))
     else:
@@ -1692,7 +1698,7 @@ def _row_quadratic_forms(X, A: np.ndarray, intercept: bool) -> np.ndarray:
     position[order] = np.arange(len(order))
     A_rows = A[np.ix_(dense_columns, order)]
     n = X.shape[0]
-    chunk = max(1, (1 << 25) // (8 * A.shape[0]))
+    chunk = max(1, (1 << 22) // (8 * A.shape[0]))
     out = np.empty(n)
     for start in range(0, n, chunk):
         stop = min(start + chunk, n)

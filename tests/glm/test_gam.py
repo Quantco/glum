@@ -671,13 +671,22 @@ def test_logdet_weighted_sum_is_accurate_for_disparate_weights(scales):
 
 @pytest.mark.parametrize("intercept", [True, False])
 @pytest.mark.parametrize("drop_first", [True, False])
-def test_row_quadratic_forms_match_dense_computation(intercept, drop_first):
+@pytest.mark.parametrize("kernel", [True, False])
+def test_row_quadratic_forms_match_dense_computation(
+    monkeypatch, intercept, drop_first, kernel
+):
     # x_i' A x_i for a split matrix with dense, sparse and categorical parts,
     # including missing levels, against the expanded dense matrix.
     import scipy.sparse as sps
     import tabmat as tm
 
     from glum._gam import _row_quadratic_forms
+
+    if not hasattr(tm.MatrixBase, "row_quadratic_forms"):
+        if kernel:
+            pytest.skip("needs a tabmat version with row_quadratic_forms")
+    elif not kernel:
+        monkeypatch.delattr(tm.MatrixBase, "row_quadratic_forms")
 
     rng = np.random.default_rng(4)
     n = 50
