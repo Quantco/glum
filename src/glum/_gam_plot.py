@@ -85,8 +85,8 @@ def plot_partial_effect(
         z = effect["fit"].to_numpy().reshape(xx.shape)
         # Symmetric limits, so that the neutral color means no effect.
         limit = max(float(np.max(np.abs(z))), 1e-12)
-        levels = MaxNLocator(20, symmetric=True).tick_values(-limit, limit)
-        filled = ax.contourf(xx, yy, z, levels=levels, cmap="RdBu_r")
+        ticks = MaxNLocator(20, symmetric=True).tick_values(-limit, limit)
+        filled = ax.contourf(xx, yy, z, levels=ticks, cmap="RdBu_r")
         ax.figure.colorbar(filled, ax=ax, label=term.label)
         ax.set_xlabel(covariates[0])
         ax.set_ylabel(covariates[1])
