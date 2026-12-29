@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import tabmat as tm
 from scipy import linalg, optimize, special
+from sklearn.utils.validation import check_is_fitted
 
 from ._distribution import (
     BinomialDistribution,
@@ -30,7 +31,12 @@ from ._formula import (
 )
 from ._gam_identifiability import flat_direction_drops
 from ._gam_inference import PenaltyBlock, random_effect_test, smooth_test
-from ._glm import GeneralizedLinearRegressor, keyword_finiteness
+from ._glm import (
+    GeneralizedLinearRegressor,
+    _group_sum,
+    get_family,
+    keyword_finiteness,
+)
 from ._linalg import _safe_sandwich_dot
 from ._link import IdentityLink, Link, LogitLink, LogLink
 from ._smooth import (
@@ -43,6 +49,7 @@ from ._typing import ArrayLike
 from ._utils import (
     _one_over_var_inf_to_val,
     ignore_tabmat_copy_warning,
+    safe_toarray,
     standardize,
     unstandardize,
 )
@@ -50,6 +57,7 @@ from ._validation import (
     check_array_tabmat_compliant,
     check_bounds,
     check_inequality_constraints,
+    check_weights,
 )
 
 # Bounds on log smoothing parameters during estimation. Penalties are scaled
@@ -75,6 +83,13 @@ def _has_known_dispersion(family: ExponentialDispersionModel) -> bool:
     ):
         return True
     return isinstance(family, TweedieDistribution) and family.power == 1
+
+
+def _has_log_likelihood(family: ExponentialDispersionModel) -> bool:
+    # REML needs the log likelihood, which is not available for all families.
+    if isinstance(family, TweedieDistribution):
+        return family.power <= 2 or family.power == 3
+    return hasattr(family, "log_likelihood")
 
 
 class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
@@ -123,6 +138,9 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
 
     family, link
         As for [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
+        The family needs a log likelihood, which rules out the generalized
+        hyperbolic secant distribution and Tweedie distributions with a power
+        above 2 other than 3.
     fit_intercept : bool, optional (default=True)
         Whether to fit an intercept. Smooth terms are constrained to sum to
         zero over the training data, so they need an intercept.
@@ -162,8 +180,8 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         are not penalized, so this is needed with an intercept. Random effects
         (`s(g, bs="re")`) always keep all levels.
     robust : bool, optional (default=False)
-        Whether `covariance_matrix` returns a sandwich (robust) estimate
-        instead of the Bayesian posterior covariance.
+        Whether `fit` stores and `covariance_matrix` returns a sandwich (robust)
+        estimate instead of the Bayesian posterior covariance.
     gradient_tol : float, optional (default=1e-8)
         Gradient tolerance of the inner (IRLS) solver.
     solver, max_iter, step_size_tol, lower_bounds, upper_bounds
@@ -172,7 +190,8 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
     monotonic_constraints : dict, optional
         As for [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
         A constraint on a variable applies to its `bs="ps"` smooths, which
-        are then monotone.
+        are then monotone. Other smooths of the variable, such as `te()`, are
+        not supported.
     expected_information, interaction_separator, categorical_format
         As for [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor].
     cat_missing_method, cat_missing_name, copy_X, check_input
@@ -199,7 +218,8 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         Negative log restricted likelihood (Laplace approximation), as mgcv
         reports for `method = "REML"`.
     covariance_matrix_ : numpy.ndarray
-        Bayesian posterior covariance of the coefficients (mgcv's `Vp`).
+        Bayesian posterior covariance of the coefficients (mgcv's `Vp`), or a
+        sandwich estimate if fitted with `robust=True` or `clusters`.
     n_outer_iter_ : int
         Number of smoothing parameter updates.
 
@@ -312,6 +332,12 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
                 f"'irls-cd' and 'irls-ls-monotonic'; got {self.solver!r}."
             )
         super()._validate_hyperparameters()
+        if not _has_log_likelihood(get_family(self.family)):
+            raise ValueError(
+                "GeneralizedAdditiveRegressor needs a family with a log likelihood, "
+                "such as the binomial, negative binomial or Tweedie with power <= 2 "
+                f"or power = 3; got {self.family!r}."
+            )
 
     # Fitting
 
@@ -337,7 +363,8 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             Target values, if the formula is one-sided.
         sample_weight : array-like, optional
             Prior weights. As in mgcv, the variance of observation `i` is
-            `scale * V(mu_i) / sample_weight_i`.
+            `scale * V(mu_i) / sample_weight_i`. Observations with zero weight
+            do not count as observations.
         offset : array-like, optional
             Added to the linear predictor.
         store_covariance_matrix : bool, optional (default=True)
@@ -362,9 +389,6 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         X_input, y_input, weight_input, offset_input = X, y, sample_weight, offset
         if not nw.dependencies.is_into_dataframe(X):
             raise TypeError("GeneralizedAdditiveRegressor requires a data frame X.")
-        for attr in ("_info_criteria",):
-            if hasattr(self, attr):
-                delattr(self, attr)
 
         formula_context = _merge_context(capture_context(context))
         X, y, sample_weight, offset, weights_sum, _, _ = (
@@ -467,6 +491,18 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         self._fisher = result["F"]
         self.smooth_terms_ = result["terms"]
         self._num_obs = len(y)
+        self._num_weighted_obs = problem.n
+        # Kept for the information criteria, which could not reproduce the fitted
+        # means without the offset.
+        weighted = problem.weights > 0
+        self._log_likelihood = float(
+            self._family_instance.log_likelihood(  # type: ignore[attr-defined]
+                y[weighted],
+                result["mu"][weighted],
+                sample_weight=problem.weights[weighted],
+                dispersion=self.scale_,
+            )
+        )
         if self.robust or clusters is not None:
             self.covariance_matrix_ = self.covariance_matrix(
                 X_input,
@@ -583,6 +619,18 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             for v in t.variables[:1]:
                 smooth_by_variable.setdefault(v, []).append(t)
         smooth_exprs = {t.expression for t in terms}
+        for var, direction in self.monotonic_constraints.items():
+            factors, _ = _resolve_monotonic_constraints_from_model_spec(
+                self.X_model_spec_, {var: direction}
+            )
+            constrained = {t.expression for t in smooth_by_variable.get(var, [])}
+            unsupported = sorted((set(factors) & smooth_exprs) - constrained)
+            if unsupported:
+                raise ValueError(
+                    f"The monotonic constraint on {var!r} cannot be enforced for "
+                    f"{', '.join(unsupported)}. Monotonic constraints are only "
+                    "supported for the covariate of s() with bs='ps'."
+                )
 
         rows = []
         parametric = {}
@@ -655,16 +703,36 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         the dispersion and $S$ the total penalty (mgcv's `Vp`). With
         `kind="frequentist"`, it is $\\phi (F + S)^{-1} F (F + S)^{-1}$
         (mgcv's `Ve`). With `robust=True` or `clusters`, it is a sandwich
-        estimate with $(F + S)^{-1}$ as the bread, which needs `X` and `y`.
+        estimate with $(H + S)^{-1}$ as the bread, where $H$ is the observed or
+        expected information. This needs `X` and `y`.
+
+        Without any arguments, it is the matrix stored in `covariance_matrix_`,
+        which is a sandwich estimate if the model was fitted with `robust=True`
+        or `clusters`.
 
         Parameters
         ----------
         X, y, sample_weight, offset
             Training data. Only needed for robust or clustered estimates.
+        mu : array-like, optional
+            Fitted means for robust or clustered estimates. Predicted if absent.
+        dispersion : float, optional
+            The dispersion. Defaults to `scale_`.
         robust : bool, optional
             Defaults to the `robust` attribute (False).
         clusters : array-like, optional
             Cluster membership for clustered standard errors.
+        expected_information : bool, optional
+            Whether robust and clustered estimates use the expected instead of
+            the observed information. Defaults to the `expected_information`
+            attribute (False).
+        store_covariance_matrix : bool, optional (default=False)
+            Whether to store the result in `covariance_matrix_`, which
+            `partial_effect` uses.
+        skip_checks : bool, optional
+            Unused.
+        context : int or mapping, optional
+            Additional context for evaluating the formula.
         penalized : bool, optional
             Accepted for compatibility with
             [`GeneralizedLinearRegressor.covariance_matrix`][glum.GeneralizedLinearRegressor.covariance_matrix].
@@ -678,37 +746,88 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             )
         if not hasattr(self, "_penalty_matrix"):
             raise ValueError("The model must be fitted first.")
-        _robust = self.robust if robust is None else robust
-        if not _robust and clusters is None:
-            if kind == "bayesian":
-                return self._Vp
-            if kind == "frequentist":
-                return self._Ve
+        if kind not in ("bayesian", "frequentist"):
             raise ValueError(f"kind must be 'bayesian' or 'frequentist'; got {kind!r}.")
-        if X is None:
-            raise ValueError("Robust covariance matrices need X (and y).")
-        if hasattr(self, "y_model_spec_") and y is None:
-            y = self.y_model_spec_.get_model_matrix(X).toarray().ravel()
-        context_ = capture_context(context)
-        Xm = self._convert_from_df(X, context=context_)
-        y = np.asarray(y, dtype=np.float64)
-        w = np.ones_like(y) if sample_weight is None else np.asarray(sample_weight)
-        mu = self.predict(X, offset=offset, context=context_) if mu is None else mu
-        phi = self.scale_ if dispersion is None else dispersion
-        gradient = self._family_instance._score_matrix(
-            self._link_instance, Xm, y, mu, w, phi, self.fit_intercept
-        )
-        H_inv = linalg.inv((self._fisher + self._penalty_matrix) / phi)
-        n = len(y)
-        if clusters is not None:
-            from ._glm import _group_sum
+        if (
+            X is None
+            and robust is None
+            and clusters is None
+            and dispersion is None
+            and expected_information is None
+            and kind == "bayesian"
+        ):
+            return self.covariance_matrix_
 
+        _robust = self.robust if robust is None else robust
+        if _robust or clusters is not None:
+            if X is None:
+                raise ValueError("Robust covariance matrices need X (and y).")
+            vcov = self._sandwich_covariance(
+                X,
+                y,
+                sample_weight,
+                offset,
+                mu=mu,
+                dispersion=self.scale_ if dispersion is None else dispersion,
+                clusters=clusters,
+                expected_information=(
+                    self.expected_information
+                    if expected_information is None
+                    else expected_information
+                ),
+                context=capture_context(context),
+            )
+        else:
+            vcov = self._Vp if kind == "bayesian" else self._Ve
+            if dispersion is not None:
+                vcov = vcov * (dispersion / self.scale_)
+        if store_covariance_matrix:
+            self.covariance_matrix_ = vcov
+        return vcov
+
+    def _sandwich_covariance(
+        self,
+        X,
+        y,
+        sample_weight,
+        offset,
+        *,
+        mu,
+        dispersion: float,
+        clusters: Optional[np.ndarray],
+        expected_information: bool,
+        context: Optional[Mapping[str, Any]],
+    ) -> np.ndarray:
+        if hasattr(self, "y_model_spec_") and y is None:
+            y = self.y_model_spec_.get_model_matrix(X, context=_merge_context(context))
+            y = y.toarray().ravel()
+        Xm = self._convert_from_df(X, context=context)
+        y = np.asarray(y, dtype=np.float64)
+        w = check_weights(sample_weight, len(y), y.dtype)
+        if mu is None:
+            mu = self.predict(X, offset=offset, context=context)
+        mu = np.asarray(mu, dtype=np.float64)
+        args = (self._link_instance, Xm, y, mu, w, dispersion, self.fit_intercept)
+        # An observation with zero weight has an infinite variance and contributes
+        # zero.
+        with np.errstate(divide="ignore"):
+            gradient = self._family_instance._score_matrix(*args)
+            if expected_information:
+                information = self._fisher / dispersion
+            else:
+                information = self._family_instance._observed_information(*args)
+        H_inv = linalg.inv(
+            safe_toarray(information) + self._penalty_matrix / dispersion
+        )
+        n = int(np.count_nonzero(w))
+        correction: float
+        if clusters is not None:
             n_groups = len(np.unique(clusters))
             grouped = _group_sum(clusters, gradient)
             meat = np.asarray(grouped.T @ grouped)
             correction = (n_groups / (n_groups - 1)) * (n - 1) / (n - self.edf_total_)
         else:
-            meat = np.asarray(gradient.sandwich(np.ones(n)))
+            meat = np.asarray(gradient.sandwich(np.ones(len(y))))
             correction = n / (n - self.edf_total_)
         return H_inv @ meat @ H_inv * correction
 
@@ -789,7 +908,7 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         coef = np.concatenate([[self.intercept_], self.coef_]) if offset else self.coef_
         Vp = np.asarray(self._Vp)
         known_scale = _has_known_dispersion(self._family_instance)
-        residual_df = None if known_scale else self._num_obs - self.edf_total_
+        residual_df = None if known_scale else self._num_weighted_obs - self.edf_total_
         # The alternative effective degrees of freedom 2 tr(A) - tr(AA), with
         # A = (X'WX + S)^{-1} X'WX, per coefficient (Wood, 2017, section 6.1.2).
         F = Vp @ self._fisher / self.scale_
@@ -832,36 +951,24 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             )
         return pd.DataFrame(rows).set_index("term")
 
-    def _compute_information_criteria(self, X, y, sample_weight=None, context=None):
-        if not hasattr(self.family_instance, "log_likelihood"):
-            raise NotImplementedError(
-                "The family does not define a log likelihood, so information "
-                "criteria cannot be computed."
-            )
-        nobs = X.shape[0]
-        if nobs != self._num_obs:
+    def _get_info_criteria(self, crit, X, y, sample_weight=None, context=None):
+        # The log likelihood of the training data is computed in `fit`, where the
+        # offset and the sample weights are known. The data are only used to check
+        # that they can be the training data.
+        check_is_fitted(self, "coef_")
+        if X is not None and len(X) != self._num_obs:
             raise ValueError(
                 "The same dataset that was used for training should also be used for "
                 "the computation of information criteria."
             )
-        mu = self.predict(X, context=context)
-        ll = self.family_instance.log_likelihood(
-            y, mu, sample_weight=sample_weight, dispersion=self.scale_
-        )
+        n = self._num_weighted_obs
         k = self.edf_total_ + (0 if _has_known_dispersion(self._family_instance) else 1)
-        aic = -2 * ll + 2 * k
-        bic = -2 * ll + np.log(nobs) * k
-        aicc = aic + 2 * k * (k + 1) / (nobs - k - 1) if nobs > k + 1 else None
-        self._info_criteria = {"aic": aic, "aicc": aicc, "bic": bic}
-        return True
-
-    def _get_info_criteria(self, crit, X, y, sample_weight=None, context=None):
-        context_ = capture_context(context)
-        if hasattr(self, "y_model_spec_") and y is None:
-            y = self.y_model_spec_.get_model_matrix(X).toarray().ravel()
-        if not hasattr(self, "_info_criteria"):
-            self._compute_information_criteria(X, y, sample_weight, context=context_)
-        return self._info_criteria[crit]
+        aic = -2 * self._log_likelihood + 2 * k
+        if crit == "aic":
+            return aic
+        if crit == "bic":
+            return -2 * self._log_likelihood + np.log(n) * k
+        return aic + 2 * k * (k + 1) / (n - k - 1) if n > k + 1 else None
 
 
 class _GamProblem:
@@ -908,7 +1015,8 @@ class _GamProblem:
         self.n_features = X.shape[1]
         self.offset_idx = int(self.fit_intercept)
         self.p = self.n_features + self.offset_idx
-        self.n = len(y)
+        # Observations with zero weight do not carry any information.
+        self.n = int(np.count_nonzero(weights))
 
         # Flat list of penalties: (term index, penalty matrix)
         self.penalties = [(i, S) for i, t in enumerate(terms) for S in t.penalties]
@@ -996,19 +1104,22 @@ class _GamProblem:
         key = tuple(np.round(np.log(sp), 12))
         if key in self._cache:
             return self._cache[key]
-        coef = self.model._solve(
-            X=self.X_std,
-            y=self.y,
-            sample_weight=self.weights / self.weights_sum,
-            P2=self.glum_p2(sp),
-            P1=np.zeros(self.n_features),
-            coef=self._coef.copy(),
-            offset=self.offset,
-            lower_bounds=self.lower_bounds,
-            upper_bounds=self.upper_bounds,
-            A_ineq=self.A_ineq,
-            b_ineq=self.b_ineq,
-        )
+        # The variance of an observation with zero weight is infinite, which the
+        # solver handles correctly, but not without a warning.
+        with np.errstate(divide="ignore"):
+            coef = self.model._solve(
+                X=self.X_std,
+                y=self.y,
+                sample_weight=self.weights / self.weights_sum,
+                P2=self.glum_p2(sp),
+                P1=np.zeros(self.n_features),
+                coef=self._coef.copy(),
+                offset=self.offset,
+                lower_bounds=self.lower_bounds,
+                upper_bounds=self.upper_bounds,
+                A_ineq=self.A_ineq,
+                b_ineq=self.b_ineq,
+            )
         self._coef = coef
         state = self.evaluate(coef, sp)
         self._cache = {key: state}
@@ -1037,9 +1148,12 @@ class _GamProblem:
         # Weights of the Fisher information, including the prior weights but
         # not the dispersion.
         mu = self.link.inverse(eta)
-        return self.link.inverse_derivative(eta) ** 2 * get_one_over_variance(
-            self.family, self.link, mu, eta, 1.0, self.weights
+        # Multiply by the prior weights, which may be zero, instead of dividing the
+        # variance by them.
+        inverse_variance = get_one_over_variance(
+            self.family, self.link, mu, eta, 1.0, np.ones_like(self.weights)
         )
+        return self.weights * self.link.inverse_derivative(eta) ** 2 * inverse_variance
 
     def evaluate(self, coef: np.ndarray, sp: np.ndarray) -> dict:
         """Quantities at a converged inner fit."""
@@ -1524,6 +1638,7 @@ class _GamProblem:
             "Ve": phi * H_inv @ F @ H_inv,
             "S": state["S"],
             "F": F,
+            "mu": state["mu"],
             "terms": terms,
         }
 
@@ -1536,7 +1651,8 @@ class _GamProblem:
         dof = self.n - np.sum(state["edf"])
         pearson = np.sum(w * (y - mu) ** 2 / variance) / dof
         # Fletcher (2012); for the Gaussian family this is RSS / (n - edf).
-        s_bar = np.mean(self.family.unit_variance_derivative(mu) * (y - mu) / variance)
+        s = self.family.unit_variance_derivative(mu) * (y - mu) / variance
+        s_bar = np.sum(s[w > 0]) / self.n
         return float(pearson / (1 + s_bar))
 
 
@@ -1744,10 +1860,14 @@ class _LogLikelihood:
     `phi * V(mu_i) / w_i`. For the normal, inverse Gaussian and gamma families,
     the dependence on the dispersion goes through the deviance and a few
     precomputed sums, so evaluating the log likelihood for many values of
-    `phi` (when profiling the dispersion) is cheap.
+    `phi` (when profiling the dispersion) is cheap. Observations with zero weight
+    are left out.
     """
 
     def __init__(self, family, y: np.ndarray, weights: np.ndarray):
+        self.weighted = None if np.all(weights > 0) else weights > 0
+        if self.weighted is not None:
+            y, weights = y[self.weighted], weights[self.weighted]
         self.family, self.y, self.weights = family, y, weights
         n = len(y)
         self.scale_in_closed_form = isinstance(
@@ -1773,6 +1893,8 @@ class _LogLikelihood:
 
     def __call__(self, mu: np.ndarray, deviance: float, phi: float) -> float:
         family, y, w = self.family, self.y, self.weights
+        if self.weighted is not None:
+            mu = mu[self.weighted]
         if self.scale_in_closed_form:
             return float(
                 self.constant - 0.5 * len(y) * np.log(phi) - deviance / (2 * phi)

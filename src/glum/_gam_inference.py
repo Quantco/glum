@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
 import numpy as np
-from scipy import linalg, stats
+from scipy import linalg, optimize, stats
 
 _EPS = np.finfo(float).eps
 # Relative size below which a weight of the reference distribution of the
@@ -39,6 +39,7 @@ _ZERO_WEIGHT_TOL = 1e-9
 # number of segments evaluated at once.
 _GAUSS_NODES, _GAUSS_WEIGHTS = np.polynomial.legendre.leggauss(12)
 _SEGMENTS_PER_BATCH = 4096
+_MAX_SEGMENTS = 200_000
 
 
 @dataclass
@@ -46,6 +47,10 @@ class SmoothTestResult:
     statistic: float
     p_value: float
     ref_df: float
+
+
+# The result for a smooth about which the data carry no information.
+_NO_TEST = SmoothTestResult(statistic=np.nan, p_value=np.nan, ref_df=0.0)
 
 
 class PenaltyBlock(NamedTuple):
@@ -96,7 +101,13 @@ def _imhof_sf(q: float, weights: np.ndarray, dfs: np.ndarray, tol=1e-9) -> float
     # pi / speed contain at most half an oscillation of the integrand. Extra,
     # geometrically spaced breakpoints resolve the region near zero.
     speed = 0.5 * (abs(q) + float(np.abs(weights) @ dfs))
-    n_segments = int(np.clip(np.ceil(cut * speed / np.pi), 64, 200_000))
+    n_segments = max(int(np.ceil(cut * speed / np.pi)), 64)
+    if n_segments > _MAX_SEGMENTS:
+        # With few degrees of freedom, the integrand decays slowly and
+        # oscillates too often to resolve, in particular for a large q.
+        if q > 0 and np.all(weights > 0):
+            return _contour_sf(q, weights, dfs)
+        n_segments = _MAX_SEGMENTS
     breaks = np.union1d(
         np.linspace(0.0, cut, n_segments + 1), np.geomspace(cut * 1e-9, cut, 64)
     )
@@ -111,6 +122,42 @@ def _imhof_sf(q: float, weights: np.ndarray, dfs: np.ndarray, tol=1e-9) -> float
         integrand = np.sin(theta) / (u * np.exp(log_modulus))
         integral += float(half_width @ (integrand @ _GAUSS_WEIGHTS))
     return float(np.clip(0.5 + integral / np.pi, 0.0, 1.0))
+
+
+def _contour_sf(q: float, weights: np.ndarray, dfs: np.ndarray) -> float:
+    # P(Q > q) for q > 0 and positive weights, by inverting the Laplace transform
+    # P(Q > q) = 1 / (2 pi i) int exp(K(s) - s q) / s ds, with the cumulant
+    # generating function K(s) = -sum_i dfs_i log(1 - 2 w_i s) / 2. The path
+    # crosses the real axis between the pole at 0 and the first singularity of K
+    # at 1 / (2 max w), at the minimum of the integrand (its saddle point), and
+    # then bends around the singularities to the right, where exp(-s q) decays.
+    # The integrand does not oscillate near the saddle point, so this has a small
+    # relative error also for tiny probabilities.
+    upper = 0.5 / np.max(weights)
+    if stats.chi2.sf(2 * q * upper, np.sum(dfs)) == 0:
+        # An upper bound on the probability: all weights at their maximum.
+        return 0.0
+
+    def slope(s):
+        return np.sum(dfs * weights / (1 - 2 * weights * s)) - q - 1 / s
+
+    saddle = optimize.brentq(slope, upper * 1e-12, upper * (1 - 1e-12), xtol=1e-300)
+    curvature = (
+        np.sum(2 * dfs * weights**2 / (1 - 2 * weights * saddle) ** 2) + 1 / saddle**2
+    )
+    width = 1 / np.sqrt(curvature)
+
+    # The upper half of the path, s = saddle + width (i t + t^2 / 2) with
+    # t = sinh(v); the lower half is its mirror image. The trapezoidal rule
+    # converges exponentially fast. Stop where exp(-s q) is negligible.
+    v = np.arange(0.0, np.arcsinh(np.sqrt(100 / (width * q))) + 0.02, 0.02)
+    t = np.sinh(v)
+    s = saddle + width * (1j * t + t**2 / 2)
+    ds = width * (1j + t) * np.cosh(v)
+    log_integrand = -0.5 * (np.log(1 - 2 * np.multiply.outer(s, weights)) @ dfs) - s * q
+    values = (np.exp(log_integrand) / s * ds).imag
+    values[0] /= 2
+    return float(np.clip(np.sum(values) * 0.02 / np.pi, 0.0, 1.0))
 
 
 def _tail_probability(
@@ -169,6 +216,8 @@ def smooth_test(
     # for a fractional rank.
     axes = axes * np.where(axes[0] < 0, -1.0, 1.0)
 
+    if variances[0] <= 0:
+        return _NO_TEST
     n_axes = int(np.sum(variances > variances[0] * len(variances) * _EPS))
     ref_df = min(rank, n_axes)
     # z in the coordinates of the principal axes, scaled to unit variance.
@@ -268,6 +317,8 @@ def random_effect_test(
     Ve = (Vp @ G @ Vp / scale)[np.ix_(tested, tested)]
     weights = linalg.eigh((Ve + Ve.T) / (2 * scale), C, eigvals_only=True)
     weights = np.clip(weights, 0, None)
+    if not np.any(weights > 0):
+        return _NO_TEST
     ref_df = int(np.sum(weights > weights.max() * _ZERO_WEIGHT_TOL))
     p_value = _tail_probability(statistic, weights, residual_df)
     return SmoothTestResult(statistic, p_value, float(ref_df))

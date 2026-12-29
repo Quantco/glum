@@ -395,7 +395,7 @@ If the model only has L2 penalties, `covariance_matrix(..., penalized=True)` ret
 
 - There are other types of smooths. Use `bs='cr'` for cubic regression splines, and `by=` for a separate smooth per level of a factor or for a smooth that varies the slope of another covariate. `select=True` adds an extra penalty that can remove a term entirely. `te()` also accepts three or more covariates. Terms may overlap, so you can use `s(latitude) + s(longitude) + te(latitude, longitude)` to separate the main effects from the interaction. See [`GeneralizedAdditiveRegressor`][glum.GeneralizedAdditiveRegressor] for details.
 - You can add parametric terms, such as `C(vehicle_brand)` or `log(density)`, to the formula as usual. Use `alpha` to add a ridge penalty to them.
-- All families and links of [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor] are supported, as are sample weights, offsets, and robust or clustered standard errors.
+- The links of [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor] and all of its families with a log likelihood are supported (that is, all but the generalized hyperbolic secant and Tweedie distributions with a power above 2 other than 3), as are sample weights, offsets, and robust or clustered standard errors.
 - For large data sets, `optimizer='perf'` estimates the smoothing parameters by performance iteration, which needs a single pass over the data per iteration. With 4.4 million insurance policies and twelve smooths, this takes about half a minute instead of a few minutes, and the fit is practically the same. Like mgcv's `bam`, it approximates the REML estimate for families other than the Gaussian.
 
 ## References

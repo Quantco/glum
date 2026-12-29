@@ -102,6 +102,18 @@ def _categories(x) -> list:
     return list(pd.unique(pd.Series(np.asarray(x, dtype=object)).dropna()))
 
 
+def _observed_levels(x) -> list:
+    # The levels that occur, in the order of the categories: like for
+    # categorical terms, tabmat only encodes those.
+    observed = set(pd.unique(_to_labels(x)))
+    return [level for level in _categories(x) if level in observed]
+
+
+def _check_no_missing(labels: np.ndarray, what: str) -> None:
+    if pd.isna(labels).any():
+        raise ValueError(f"The {what} of a smooth term has missing values.")
+
+
 def _is_categorical(x) -> bool:
     if isinstance(x, nw.Series):
         return not x.dtype.is_numeric()
@@ -400,8 +412,9 @@ def s(
         For `bs="ps"`: `(m1, m2)` gives B-splines of degree `m1 + 1` and an
         order-`m2` difference penalty. Default `(2, 2)`.
     by : optional
-        A factor (one smooth per level, each with its own smoothing parameter)
-        or a numeric variable (varying coefficient model).
+        A factor (one smooth per level that occurs in the training data, each
+        with its own smoothing parameter) or a numeric variable (varying
+        coefficient model). A factor must not have missing values.
     sp : float or sequence of float, optional
         Fixed smoothing parameters. Estimated if omitted.
     select : bool
@@ -452,7 +465,7 @@ def s(
             "variables": [variable],
             "by_kind": by_kind,
             "by_name": None if by is None else _name(by, "by"),
-            "by_levels": _categories(by) if by_kind == "factor" else None,
+            "by_levels": _observed_levels(by) if by_kind == "factor" else None,
             "sp": _check_sp(sp, len(penalties)),
         }
         _state[SMOOTH_STATE_KEY] = state
@@ -475,7 +488,8 @@ def s(
             _without_dropped({str(i + 1): X[:, i] * z for i in range(n_cols)}, state)
         )
     labels = _to_labels(by)
-    unknown = set(pd.unique(labels)) - set(state["by_levels"]) - {None}
+    _check_no_missing(labels, "by variable")
+    unknown = set(pd.unique(labels)) - set(state["by_levels"])
     if unknown:
         raise ValueError(
             f"Unknown levels of the by variable: {sorted(map(str, unknown))}."
@@ -493,10 +507,7 @@ def _random_effect(data, by, sp, _state: dict):
         raise ValueError("by is not supported for bs='re'.")
     g = data[0]
     if SMOOTH_STATE_KEY not in _state:
-        # The levels that occur, in the order of the categories: like for
-        # categorical terms, tabmat only encodes those.
-        observed = set(pd.unique(_to_labels(g))) - {None}
-        levels = [level for level in _categories(g) if level in observed]
+        levels = _observed_levels(g)
         n_cols = len(levels)
         if len(data) > 2:
             raise ValueError(
@@ -531,6 +542,7 @@ def _random_effect(data, by, sp, _state: dict):
             kind="categorical",
             spans_intercept=False,
         )
+    _check_no_missing(labels, "factor of a random slope")
     z = _to_numpy(data[1])
     return _factor_values(
         {str(level): (labels == level).astype(np.float64) * z for level in levels}

@@ -33,6 +33,10 @@ _NULL_SPACE_TOL = 1e-8
 # directions below which a direction counts as flat. This is the square of a
 # relative singular value of 1e-6.
 _FLAT_TOL = 1e-12
+# Part of the smooth columns in the (scaled, orthonormal) flat directions below
+# which it is a rounding error. The remaining flat directions then only involve
+# parametric columns, and deleting a column of a smooth cannot remove them.
+_NEGLIGIBLE_PART = 1e-6
 # Only terms whose columns carry at least this fraction of the largest
 # part in the flat directions are considered for deleting a column.
 _PIVOT_TOL = 0.1
@@ -66,6 +70,7 @@ def flat_direction_drops(
         positions of those columns among the term's columns.
     """
     p = gram.shape[0]
+    gram = _scaled_gram(terms, gram, offset)
     # Basis of all unpenalized directions: the unpenalized coefficients and the
     # null spaces of the penalties of the smooth terms.
     blocks = [np.eye(p)[:, unpenalized]]
@@ -96,7 +101,7 @@ def flat_direction_drops(
     chosen = []
     while D.shape[1] > 0:
         size = np.linalg.norm(D, axis=1) * candidate
-        if np.max(size) == 0:
+        if np.max(size) <= _NEGLIGIBLE_PART:
             break
         eligible = size > _PIVOT_TOL * np.max(size)
         preferred = eligible & (priority == priority[eligible].max())
@@ -115,6 +120,35 @@ def flat_direction_drops(
         if len(positions):
             drops[i] = positions
     return drops
+
+
+def _scaled_gram(
+    terms: Sequence[SmoothTerm], gram: np.ndarray, offset: int
+) -> np.ndarray:
+    # Make the Gram matrix independent of the location and scale of the
+    # covariates, so that a parametric column in large or small units does not
+    # change which directions count as flat. Both steps only change the basis of
+    # the unpenalized directions: the intercept, which is never penalized,
+    # absorbs the means of the other columns, and each parametric column and
+    # each smooth term is multiplied by a constant. A smooth gets a single
+    # constant for all of its columns, which keeps the null space of its penalty.
+    original = np.diag(gram).copy()
+    gram = np.array(gram, dtype=np.float64)
+    if offset:
+        means = gram[0] / gram[0, 0]
+        gram -= np.outer(means, means) * gram[0, 0]
+        gram[0, 0] = original[0]
+    # What is left of a constant column after centering is a rounding error,
+    # which must not be scaled up.
+    size = np.diag(gram).copy()
+    constant = size <= _FLAT_TOL * original
+    size[constant] = original[constant]
+    for term in terms:
+        cols = term.columns + offset
+        size[cols] = np.max(size[cols], initial=0.0)
+    size[size <= 0] = 1.0
+    scale = np.sqrt(size)
+    return gram / np.outer(scale, scale)
 
 
 def _penalty_null_space(term: SmoothTerm) -> np.ndarray:

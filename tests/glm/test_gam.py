@@ -10,8 +10,14 @@ import pandas as pd
 import pytest
 from sklearn.base import clone
 
-from glum import GeneralizedAdditiveRegressor, TweedieDistribution
+from glum import (
+    GeneralizedAdditiveRegressor,
+    GeneralizedHyperbolicSecant,
+    TweedieDistribution,
+)
+from glum._gam_identifiability import flat_direction_drops
 from glum._gam_inference import chi2_mixture_sf
+from glum._smooth import SMOOTH_TRANSFORMS
 
 REFERENCE_DIR = Path(__file__).parent / "gam_reference"
 
@@ -773,3 +779,234 @@ def test_random_effect_with_unused_category():
 
     with pytest.raises(FactorEvaluationError, match="Unknown levels"):
         model.predict(df.assign(g=pd.Categorical(["d"] * n, categories=list("abcd"))))
+
+
+def _simulated(n=1000, seed=0) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    df = pd.DataFrame({"x": rng.uniform(size=n), "z": rng.uniform(size=n)})
+    df["g"] = pd.Categorical(rng.choice(list("abc"), n), categories=list("abcd"))
+    df["y"] = np.sin(6 * df["x"]) + df["z"] + rng.normal(0, 0.3, n)
+    df["y_pos"] = np.exp(0.5 * df["y"])
+    return df
+
+
+@pytest.mark.parametrize(
+    "location, scale", [(0, 1e-7), (0, 1e7), (5e5, 2e5), (1e6, 1.0)]
+)
+def test_units_of_a_covariate_do_not_affect_smooths(location, scale):
+    df = _simulated()
+    v = np.random.default_rng(1).normal(size=len(df))
+    df["v"] = location + scale * v
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ v + s(x)", smoothing="fixed", sp=[1.0]
+    ).fit(df)
+    standard = df.assign(v=v)
+    expected = GeneralizedAdditiveRegressor(
+        formula="y ~ v + s(x)", smoothing="fixed", sp=[1.0]
+    ).fit(standard)
+    assert len(model.smooth_terms_[0].columns) == 9
+    np.testing.assert_allclose(model.predict(df), expected.predict(standard), atol=1e-6)
+
+
+@pytest.mark.parametrize("scale", [1e-5, 1.0, 1e7])
+def test_overlap_is_found_for_any_units(scale):
+    df = _simulated()
+    df["x"] = scale * df["x"]
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ x + s(x)", smoothing="fixed", sp=[1.0]
+    ).fit(df)
+    assert len(model.smooth_terms_[0].columns) == 8
+
+
+def test_collinear_parametric_terms_do_not_delete_smooth_columns():
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ z + s(x)", smoothing="fixed", sp=[1.0]
+    ).fit(df)
+    X = model.X_model_spec_.get_model_matrix(df, context=SMOOTH_TRANSFORMS).toarray()
+    design = np.column_stack([np.ones(len(df)), X, 2 * df["z"]])
+    unpenalized = np.ones(design.shape[1], dtype=bool)
+    unpenalized[model.smooth_terms_[0].columns + 1] = False
+    gram = design.T @ design
+    assert flat_direction_drops(model.smooth_terms_, gram, unpenalized, 1) == {}
+
+
+@pytest.mark.parametrize("q", [1.0, 30.0, 200.0, 1000.0])
+@pytest.mark.parametrize("w", [0.5, 1e-9])
+def test_chi2_mixture_with_few_weights(w, q):
+    from scipy import integrate, stats
+
+    # Condition on the first variable z^2 with weight 1.
+    def integrand(z):
+        return 2 * stats.norm.pdf(z) * stats.chi2.sf((q - z**2) / w, 1)
+
+    root = np.sqrt(q)
+    points = [root * (1 - 1e-6), root * (1 - 1e-3)]
+    expected = stats.chi2.sf(q, 1)
+    expected += integrate.quad(integrand, 0, root, points=points, epsabs=1e-13)[0]
+    np.testing.assert_allclose(chi2_mixture_sf(q, [1.0, w]), expected, atol=1e-7)
+    assert chi2_mixture_sf(1e4, [1.0, w]) == 0
+
+
+def test_stored_clustered_covariance_is_used_for_inference():
+    df = _simulated()
+    clusters = df["g"].cat.codes.to_numpy()
+    model = GeneralizedAdditiveRegressor(formula="y ~ s(x)").fit(df, clusters=clusters)
+    se = np.sqrt(np.diag(model.covariance_matrix_))
+    np.testing.assert_allclose(model.std_errors(), se)
+    np.testing.assert_allclose(model.coef_table()["se"], se)
+    bayesian = np.sqrt(np.diag(model.covariance_matrix(robust=False)))
+    assert not np.allclose(bayesian, se)
+
+
+def test_robust_model_needs_no_data_for_the_coefficient_table():
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(formula="y ~ s(x)", robust=True).fit(df)
+    se = np.sqrt(np.diag(model.covariance_matrix(df)))
+    np.testing.assert_allclose(model.std_errors(), se)
+    np.testing.assert_allclose(model.coef_table()["se"], se)
+
+
+def test_covariance_matrix_options():
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(
+        formula="y_pos ~ s(x)", family="gamma", link="log"
+    ).fit(df)
+    Vp = model.covariance_matrix()
+    np.testing.assert_allclose(
+        model.covariance_matrix(dispersion=100.0), Vp * 100 / model.scale_
+    )
+    expected = model.covariance_matrix(df, robust=True, expected_information=True)
+    observed = model.covariance_matrix(df, robust=True, expected_information=False)
+    assert not np.allclose(expected, observed, rtol=1e-3)
+    np.testing.assert_allclose(model.covariance_matrix(df, robust=True), observed)
+    # The dispersion cancels in the sandwich.
+    np.testing.assert_allclose(
+        model.covariance_matrix(df, robust=True, dispersion=3.0), observed
+    )
+    np.testing.assert_allclose(model.covariance_matrix_, Vp)
+    model.covariance_matrix(df, robust=True, store_covariance_matrix=True)
+    np.testing.assert_allclose(model.covariance_matrix_, observed)
+
+
+@pytest.mark.parametrize("optimizer", ["bfgs", "perf"])
+@pytest.mark.parametrize(
+    "family, response",
+    [("normal", "y"), ("gamma", "y_pos"), ("inverse.gaussian", "y_pos")],
+)
+def test_zero_weights_are_equivalent_to_omitting_rows(family, response, optimizer):
+    # The extra rows repeat the covariates, so that the bases are the same.
+    df = _simulated(seed=1)
+    extra = df.assign(**{response: df[response].to_numpy()[::-1]})
+    model = GeneralizedAdditiveRegressor(
+        formula=f"{response} ~ s(x)",
+        family=family,
+        link="identity" if family == "normal" else "log",
+        optimizer=optimizer,
+    )
+    expected = clone(model).fit(df)
+    both = pd.concat([df, extra], ignore_index=True)
+    weights = np.repeat([1.0, 0.0], len(df))
+    actual = clone(model).fit(both, sample_weight=weights)
+    assert actual.converged_
+    np.testing.assert_allclose(actual.reml_score_, expected.reml_score_, rtol=1e-6)
+    np.testing.assert_allclose(actual.sp_, expected.sp_, rtol=1e-2)
+    np.testing.assert_allclose(actual.scale_, expected.scale_, rtol=1e-4)
+    np.testing.assert_allclose(actual.predict(df), expected.predict(df), rtol=1e-3)
+    np.testing.assert_allclose(
+        actual.bic(both, None), expected.bic(df, None), rtol=1e-4
+    )
+    np.testing.assert_allclose(
+        actual.covariance_matrix(both, sample_weight=weights, robust=True),
+        expected.covariance_matrix(df, robust=True),
+        rtol=1e-2,
+        atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize(
+    "formula",
+    ["y ~ s(x) + te(x, z)", "y ~ te(x, z)", "y ~ s(z, by=x)", "y ~ s(x) + s(z, by=x)"],
+)
+def test_unsupported_monotonic_smooths_raise(formula):
+    model = GeneralizedAdditiveRegressor(
+        formula=formula, monotonic_constraints={"x": "decreasing"}
+    )
+    with pytest.raises(ValueError, match="cannot be enforced"):
+        model.fit(_simulated())
+
+
+def test_information_criteria_with_offset():
+    df = _simulated()
+    offset = 10 * df["z"].to_numpy()
+    plain = GeneralizedAdditiveRegressor(formula="y ~ s(x)").fit(df)
+    shifted = df.assign(y=df["y"] + offset)
+    model = GeneralizedAdditiveRegressor(formula="y ~ s(x)").fit(shifted, offset=offset)
+    for criterion in ["aic", "aicc", "bic"]:
+        np.testing.assert_allclose(
+            getattr(model, criterion)(shifted, None),
+            getattr(plain, criterion)(df, None),
+        )
+    with pytest.raises(ValueError, match="same dataset"):
+        model.aic(shifted.iloc[:10], None)
+
+
+def test_factor_by_with_unused_category():
+    from formulaic.errors import FactorEvaluationError
+
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(formula="y ~ s(x, by=g)").fit(df)
+    assert [t.label for t in model.smooth_terms_] == ["s(x):ga", "s(x):gb", "s(x):gc"]
+    with pytest.raises(FactorEvaluationError, match="Unknown levels"):
+        model.predict(df.assign(g=pd.Categorical(["d"] * len(df))))
+
+
+def test_smooth_without_information_has_no_p_value():
+    # All rows of one level have zero weight.
+    df = _simulated()
+    weights = (df["g"] != "c").to_numpy(dtype=float)
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ s(x, by=g)", smoothing="fixed", sp=[1.0] * 3
+    ).fit(df, sample_weight=weights)
+    p_values = model.smooth_table()["p_value"]
+    assert np.isnan(p_values["s(x):gc"])
+    assert np.all(np.isfinite(p_values[["s(x):ga", "s(x):gb"]]))
+
+
+@pytest.mark.parametrize("formula", ["y ~ s(x, by=g)", "y ~ s(g, x, bs='re')"])
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_missing_factor_values_raise(formula, backend):
+    from formulaic.errors import FactorEvaluationError
+
+    df = _simulated()
+    df["g"] = df["g"].astype(object)
+    df.loc[::10, "g"] = None
+    if backend == "polars":
+        df = pytest.importorskip("polars").from_pandas(df)
+    with pytest.raises(FactorEvaluationError, match="missing values"):
+        GeneralizedAdditiveRegressor(formula=formula).fit(df)
+
+
+@pytest.mark.parametrize(
+    "family",
+    [GeneralizedHyperbolicSecant(), "tweedie (2.5)", TweedieDistribution(4)],
+)
+def test_families_without_log_likelihood_raise(family):
+    model = GeneralizedAdditiveRegressor(formula="y_pos ~ s(x)", family=family)
+    with pytest.raises(ValueError, match="log likelihood"):
+        model.fit(_simulated())
+
+
+@pytest.mark.parametrize("clustered", [False, True])
+def test_robust_fit_with_context_on_the_left_hand_side(clustered):
+    df = _simulated()
+    context = {"f": lambda y: 2 * y}
+    model = GeneralizedAdditiveRegressor(
+        formula="f(y) ~ s(x)", robust=not clustered
+    ).fit(
+        df,
+        context=context,
+        clusters=df["g"].cat.codes.to_numpy() if clustered else None,
+    )
+    assert np.all(np.isfinite(model.std_errors()))
+    assert np.isfinite(model.aic(df, None))
