@@ -13,6 +13,7 @@ from sklearn.base import clone
 from glum import (
     GeneralizedAdditiveRegressor,
     GeneralizedHyperbolicSecant,
+    GeneralizedLinearRegressor,
     TweedieDistribution,
 )
 from glum._gam_identifiability import flat_direction_drops
@@ -1010,3 +1011,129 @@ def test_robust_fit_with_context_on_the_left_hand_side(clustered):
     )
     assert np.all(np.isfinite(model.std_errors()))
     assert np.isfinite(model.aic(df, None))
+
+
+@pytest.mark.parametrize("k", [2, 7, 100, 800])
+@pytest.mark.parametrize("ratio", [1e-3, 0.3, 0.99, 1.01, 3.0])
+def test_chi2_mixture_is_accurate_in_both_tails(k, ratio):
+    from scipy import stats
+
+    expected = stats.chi2.sf(k * ratio, k)
+    np.testing.assert_allclose(
+        chi2_mixture_sf(k * ratio, np.ones(k)), expected, rtol=1e-9
+    )
+    for k0 in [1, 40, 60_000]:
+        expected = stats.f.sf(ratio, k, k0)
+        actual = chi2_mixture_sf(
+            0.0,
+            np.append(np.ones(k), -ratio * k / k0),
+            np.append(np.ones(k), k0),
+        )
+        np.testing.assert_allclose(actual, expected, rtol=1e-6)
+
+
+def test_labels_show_transformed_covariates():
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ s(log(x)) + s(log(z)) + s(x + 1, by=g) + te(x, log(z), k=4)",
+        smoothing="fixed",
+        sp=[1.0] * 7,
+    ).fit(df)
+    assert list(model.smooth_table().index) == [
+        "s(log(x))",
+        "s(log(z))",
+        "s(x + 1):ga",
+        "s(x + 1):gb",
+        "s(x + 1):gc",
+        "te(x,log(z))",
+    ]
+
+
+def test_terms_with_the_same_label_need_their_expressions():
+    df = _simulated()
+    formula = "y ~ s(x, k=5) + s(x, bs='cr')"
+    model = GeneralizedAdditiveRegressor(formula=formula).fit(df)
+    with pytest.raises(ValueError, match="Several smooth terms"):
+        model.partial_effect(df, "s(x)")
+    total = sum(
+        model.partial_effect(df, term.expression)["fit"] for term in model.smooth_terms_
+    )
+    np.testing.assert_allclose(total + model.intercept_, model.linear_predictor(df))
+    with pytest.raises(ValueError, match="labels of several terms"):
+        GeneralizedAdditiveRegressor(formula=formula, sp={"s(x)": 1.0}).fit(df)
+
+
+def test_partial_effect_only_needs_the_variables_of_the_term():
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ x + C(g) + s(x) + s(z, by=g) + te(x, z) + s(g, bs='re')",
+        smoothing="fixed",
+        sp=[1.0] * 7,
+    ).fit(df)
+    total = model.intercept_ + df[["x"]].to_numpy() @ model.coef_[:1]
+    for name in ["b", "c"]:
+        coef = model.coef_[model.feature_names_.index(f"C(g)[{name}]")]
+        total = total + coef * (df["g"] == name).to_numpy()
+    for expression, columns in [
+        ("s(x)", ["x"]),
+        ("s(z, by=g)", ["z", "g"]),
+        ("te(x, z)", ["x", "z"]),
+        ("s(g, bs='re')", ["g"]),
+    ]:
+        effect = model.partial_effect(df[columns], expression)
+        pd.testing.assert_frame_equal(effect, model.partial_effect(df, expression))
+        total = total + effect["fit"].to_numpy()
+    np.testing.assert_allclose(total, model.linear_predictor(df))
+
+
+@pytest.mark.parametrize("backend", ["pandas", "polars"])
+def test_plot_partial_effect(backend):
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    df = _simulated()
+    df["g"] = df["g"].astype(str)
+    model = GeneralizedAdditiveRegressor(
+        formula=(
+            "y ~ s(log(x)) + s(z, by=g) + s(z, by=x) + te(x, z)"
+            " + s(g, bs='re') + te(x, log(z), x)"
+        ),
+        smoothing="fixed",
+        sp=[1.0] * 11,
+    ).fit(df)
+    data = df
+    if backend == "polars":
+        data = pytest.importorskip("polars").from_pandas(df)
+
+    ax = model.plot_partial_effect(data, "s(log(x))", ax=plt.figure().gca())
+    x, fit = ax.lines[0].get_data()
+    assert ax.get_xlabel() == "x"
+    np.testing.assert_allclose(x[[0, -1]], [df["x"].min(), df["x"].max()])
+    expected = model.partial_effect(pd.DataFrame({"x": x}), "s(log(x))")["fit"]
+    np.testing.assert_allclose(fit, expected)
+
+    ax = model.plot_partial_effect(data, "s(z, by=g)", ax=plt.figure().gca())
+    assert len(ax.lines) == 3
+    ax = model.plot_partial_effect(data, "s(z):gb", ax=plt.figure().gca())
+    assert len(ax.lines) == 1
+    ax = model.plot_partial_effect(data, "s(z):x", ax=plt.figure().gca())
+    assert len(ax.lines) == 1
+    ax = model.plot_partial_effect(data, "s(g)", ax=plt.figure().gca())
+    assert len(ax.get_yticks()) == 3
+    ax = model.plot_partial_effect(data, "te(x,z)", ax=plt.figure().gca())
+    assert (ax.get_xlabel(), ax.get_ylabel()) == ("x", "z")
+    with pytest.raises(ValueError, match="Cannot plot"):
+        model.plot_partial_effect(data, "te(x,log(z),x)")
+    plt.close("all")
+
+
+def test_information_criteria_do_not_need_y():
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(formula="y ~ s(x)").fit(df)
+    assert model.aic(df) == model.aic(df, None)
+    glm = GeneralizedLinearRegressor(formula="y ~ x", alpha=0).fit(df)
+    expected = GeneralizedLinearRegressor(alpha=0).fit(df[["x"]], df["y"])
+    np.testing.assert_allclose(glm.bic(df), expected.bic(df[["x"]], df["y"]))
+    with pytest.raises(ValueError, match="y is required"):
+        GeneralizedLinearRegressor(alpha=0).fit(df[["x"]], df["y"]).aic(df[["x"]])

@@ -26,28 +26,20 @@ plt.rcParams.update(
 )
 
 
-def _grid(reference: dict, variable: str, values) -> pd.DataFrame:
-    # Data that varies one covariate and holds the others at reference values.
-    grid = pd.DataFrame(reference, index=range(len(values)))
-    grid[variable] = values
-    return grid
-
-
 def _centered(truth, values, data_values):
     # Smooths sum to zero over the data, so center the true curve the same way.
     return truth(values) - truth(data_values).mean()
 
 
-def plot_smooth_effects(model, df, reference, panels):
+def plot_smooth_effects(model, df, panels):
     """Plot smooths with 95% bands and the true curves.
 
     `panels` is a list of (variable, grid values, true function, axis label).
     """
     fig, axes = plt.subplots(1, len(panels), figsize=(9, 3.6), sharey=True)
     for ax, (variable, values, truth, label) in zip(axes, panels):
-        effect = model.partial_effect(
-            _grid(reference, variable, values), f"s({variable})"
-        )
+        grid = pd.DataFrame({variable: values})
+        effect = model.partial_effect(grid, f"s({variable})")
         ax.fill_between(
             values,
             effect["fit"] - 1.96 * effect["se"],
@@ -74,11 +66,10 @@ def plot_smooth_effects(model, df, reference, panels):
     plt.show()
 
 
-def plot_random_effects(model, df, reference, variable, true_effects):
+def plot_random_effects(model, df, variable, true_effects):
     """Plot the estimated random effects with 95% intervals and the truth."""
     levels = list(true_effects)
-    grid = pd.DataFrame(reference, index=range(len(levels)))
-    grid[variable] = levels
+    grid = pd.DataFrame({variable: levels})
     effects = model.partial_effect(grid, f"s({variable})").set_axis(levels)
     # The intercept absorbs the mean of the true effects.
     effects["truth"] = pd.Series(true_effects) - np.mean(list(true_effects.values()))
@@ -119,16 +110,14 @@ def plot_random_effects(model, df, reference, variable, true_effects):
     plt.show()
 
 
-def plot_surface(model, df, reference, term, x, y, truth):
+def plot_surface(model, df, term, x, y, truth):
     """Plot a two-dimensional smooth next to the true surface.
 
     `x` and `y` are (variable, grid values, axis label) for the two axes.
     """
     (x_name, x_values, x_label), (y_name, y_values, y_label) = x, y
     xx, yy = np.meshgrid(x_values, y_values)
-    grid = pd.DataFrame(reference, index=range(xx.size))
-    grid[x_name] = xx.ravel()
-    grid[y_name] = yy.ravel()
+    grid = pd.DataFrame({x_name: xx.ravel(), y_name: yy.ravel()})
     estimate = model.partial_effect(grid, term)["fit"].to_numpy().reshape(xx.shape)
     true = truth(**{x_name: xx, y_name: yy})
     true = true - truth(**{x_name: df[x_name], y_name: df[y_name]}).mean()
@@ -152,7 +141,7 @@ def plot_surface(model, df, reference, term, x, y, truth):
     plt.show()
 
 
-def plot_reml_profile(sp_grid, scores, contrasts, df, reference, truth):
+def plot_reml_profile(sp_grid, scores, contrasts, df, truth):
     """Plot the REML criterion over smoothing parameters of s(age) and the fits.
 
     `contrasts` is a list of (name, smoothing parameter, fitted model).
@@ -198,7 +187,7 @@ def plot_reml_profile(sp_grid, scores, contrasts, df, reference, truth):
     left.set_ylabel("REML criterion (relative to minimum)")
     left.set_title("REML criterion", loc="left")
 
-    grid = _grid(reference, "age", ages)
+    grid = pd.DataFrame({"age": ages})
     for name, _, fit in contrasts:
         right.plot(
             ages,

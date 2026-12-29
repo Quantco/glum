@@ -12,7 +12,7 @@ Two tests are implemented, both at fixed smoothing parameters:
   model.
 
 Both statistics are referred to weighted sums of chi-squared variables, whose
-tail probabilities are computed with Imhof's (1961) inversion formula.
+tail probabilities are computed by numerical inversion of the Laplace transform.
 
 References
 ----------
@@ -35,11 +35,6 @@ _EPS = np.finfo(float).eps
 # random effect test counts as zero (and does not add to its degrees of
 # freedom).
 _ZERO_WEIGHT_TOL = 1e-9
-# Gauss-Legendre rule used on each segment of the Imhof integral, and the
-# number of segments evaluated at once.
-_GAUSS_NODES, _GAUSS_WEIGHTS = np.polynomial.legendre.leggauss(12)
-_SEGMENTS_PER_BATCH = 4096
-_MAX_SEGMENTS = 200_000
 
 
 @dataclass
@@ -64,8 +59,8 @@ class PenaltyBlock(NamedTuple):
 def chi2_mixture_sf(q: float, weights, dfs=None) -> float:
     """Return `P(sum_i weights[i] * X_i > q)` for independent `X_i ~ chi2(dfs[i])`.
 
-    The weights may be negative, and the degrees of freedom need not be
-    integers.
+    The weights may be negative if `q` is zero, and the degrees of freedom need
+    not be integers.
     """
     weights = np.asarray(weights, dtype=float)
     dfs = np.ones_like(weights) if dfs is None else np.asarray(dfs, dtype=float)
@@ -73,91 +68,69 @@ def chi2_mixture_sf(q: float, weights, dfs=None) -> float:
     weights, dfs = weights[nonzero], dfs[nonzero]
     if len(weights) == 0:
         return float(q < 0)
+    if len(weights) == 1 and weights[0] > 0:
+        return float(stats.chi2.sf(q / weights[0], dfs[0]))
     if np.all(weights > 0):
         if q <= 0:
             return 1.0
-        if len(weights) == 1:
-            return float(stats.chi2.sf(q / weights[0], dfs[0]))
-    return _imhof_sf(q, weights, dfs)
-
-
-def _imhof_sf(q: float, weights: np.ndarray, dfs: np.ndarray, tol=1e-9) -> float:
-    # Imhof (1961): P(Q > q) = 1/2 + (1/pi) int_0^inf sin(theta(u)) / (u rho(u)) du
-    # with theta(u) = sum_i dfs_i atan(w_i u) / 2 - q u / 2 and
-    # rho(u) = prod_i (1 + w_i^2 u^2)^(dfs_i / 4).
-    def phase_and_log_modulus(u):
-        wu = np.multiply.outer(u, weights)
-        theta = 0.5 * (np.arctan(wu) @ dfs) - 0.5 * q * u
-        return theta, 0.25 * (np.log1p(wu**2) @ dfs)
-
-    # Truncate where the integrand's envelope 1 / (u rho(u)) integrates to less
-    # than tol beyond the cut (a bound from Imhof's paper).
-    half_df = 0.5 * float(np.sum(dfs))
-    cut = 1.0 / np.max(np.abs(weights))
-    while np.log(np.pi * half_df * cut) + phase_and_log_modulus(cut)[1] < -np.log(tol):
-        cut *= 2
-
-    # theta changes by at most `speed` per unit of u, so segments of length
-    # pi / speed contain at most half an oscillation of the integrand. Extra,
-    # geometrically spaced breakpoints resolve the region near zero.
-    speed = 0.5 * (abs(q) + float(np.abs(weights) @ dfs))
-    n_segments = max(int(np.ceil(cut * speed / np.pi)), 64)
-    if n_segments > _MAX_SEGMENTS:
-        # With few degrees of freedom, the integrand decays slowly and
-        # oscillates too often to resolve, in particular for a large q.
-        if q > 0 and np.all(weights > 0):
-            return _contour_sf(q, weights, dfs)
-        n_segments = _MAX_SEGMENTS
-    breaks = np.union1d(
-        np.linspace(0.0, cut, n_segments + 1), np.geomspace(cut * 1e-9, cut, 64)
-    )
-    integral = 0.0
-    for start in range(0, len(breaks) - 1, _SEGMENTS_PER_BATCH):
-        left = breaks[start : start + _SEGMENTS_PER_BATCH]
-        right = breaks[start + 1 : start + _SEGMENTS_PER_BATCH + 1]
-        left = left[: len(right)]
-        center, half_width = (left + right) / 2, (right - left) / 2
-        u = center[:, None] + half_width[:, None] * _GAUSS_NODES
-        theta, log_modulus = phase_and_log_modulus(u)
-        integrand = np.sin(theta) / (u * np.exp(log_modulus))
-        integral += float(half_width @ (integrand @ _GAUSS_WEIGHTS))
-    return float(np.clip(0.5 + integral / np.pi, 0.0, 1.0))
+    elif q != 0:
+        raise ValueError("With negative weights, q must be zero.")
+    elif np.all(weights < 0):
+        return 0.0
+    return _contour_sf(q, weights, dfs)
 
 
 def _contour_sf(q: float, weights: np.ndarray, dfs: np.ndarray) -> float:
-    # P(Q > q) for q > 0 and positive weights, by inverting the Laplace transform
+    # P(Q > q) by inverting the Laplace transform:
     # P(Q > q) = 1 / (2 pi i) int exp(K(s) - s q) / s ds, with the cumulant
-    # generating function K(s) = -sum_i dfs_i log(1 - 2 w_i s) / 2. The path
-    # crosses the real axis between the pole at 0 and the first singularity of K
-    # at 1 / (2 max w), at the minimum of the integrand (its saddle point), and
-    # then bends around the singularities to the right, where exp(-s q) decays.
-    # The integrand does not oscillate near the saddle point, so this has a small
-    # relative error also for tiny probabilities.
+    # generating function K(s) = -sum_i dfs_i log(1 - 2 w_i s) / 2. The path crosses
+    # the real axis between the pole at 0 and the first singularity of K to its
+    # right, 1 / (2 max w), at the minimum of the integrand (its saddle point). To
+    # the left of the pole, the same integral is -P(Q < q), which we use for q below
+    # the mean of Q. Near the saddle point, the integrand does not oscillate, unlike
+    # in Imhof's (1961) formula, so the relative error is small also for tiny
+    # probabilities.
     upper = 0.5 / np.max(weights)
-    if stats.chi2.sf(2 * q * upper, np.sum(dfs)) == 0:
+    if q > 0 and stats.chi2.sf(2 * q * upper, np.sum(dfs)) == 0:
         # An upper bound on the probability: all weights at their maximum.
         return 0.0
+    lower_tail = 0 < q < weights @ dfs
 
     def slope(s):
         return np.sum(dfs * weights / (1 - 2 * weights * s)) - q - 1 / s
 
-    saddle = optimize.brentq(slope, upper * 1e-12, upper * (1 - 1e-12), xtol=1e-300)
-    curvature = (
-        np.sum(2 * dfs * weights**2 / (1 - 2 * weights * saddle) ** 2) + 1 / saddle**2
-    )
-    width = 1 / np.sqrt(curvature)
+    if lower_tail:
+        bracket = (-(np.sum(dfs) / 2 + 2) / q, -1 / q)
+    else:
+        bracket = (upper * 1e-12, upper * (1 - 1e-12))
+    saddle = optimize.brentq(slope, *bracket, xtol=1e-300)
 
-    # The upper half of the path, s = saddle + width (i t + t^2 / 2) with
-    # t = sinh(v); the lower half is its mirror image. The trapezoidal rule
-    # converges exponentially fast. Stop where exp(-s q) is negligible.
-    v = np.arange(0.0, np.arcsinh(np.sqrt(100 / (width * q))) + 0.02, 0.02)
+    # The upper half of the path, s = saddle + width (i t + bend t^2 / 2); the lower
+    # half is its mirror image. It has the curvature of the path of steepest descent
+    # unless that bends to the left. If q > 0 (and all weights are positive), we
+    # ignore the pole for the curvature, so that the path always bends around the
+    # singularities to the right, where exp(-s q) decays.
+    ratio = weights / (1 - 2 * weights * saddle)
+    second, third = 2 * dfs @ ratio**2, 8 * dfs @ ratio**3
+    width = 1 / np.sqrt(second + 1 / saddle**2)
+    if q > 0:
+        bend = width * third / (3 * second)
+    else:
+        bend = max((third - 2 / saddle**3) * width**3 / 3, 0.0)
+
+    # With t = sinh(v), the integrand decays at least like exp(-sum(dfs) v / 2), with
+    # the sum over the positive weights, and the trapezoidal rule converges
+    # exponentially fast.
+    step = 0.02
+    v = np.arange(0.0, 80 / min(np.sum(dfs[weights > 0]), 80.0) + 5, step)
     t = np.sinh(v)
-    s = saddle + width * (1j * t + t**2 / 2)
-    ds = width * (1j + t) * np.cosh(v)
+    s = saddle + width * (1j * t + bend * t**2 / 2)
+    ds = width * (1j + bend * t) * np.cosh(v)
     log_integrand = -0.5 * (np.log(1 - 2 * np.multiply.outer(s, weights)) @ dfs) - s * q
     values = (np.exp(log_integrand) / s * ds).imag
     values[0] /= 2
-    return float(np.clip(np.sum(values) * 0.02 / np.pi, 0.0, 1.0))
+    integral = np.sum(values) * step / np.pi
+    return float(np.clip(1 + integral if lower_tail else integral, 0.0, 1.0))
 
 
 def _tail_probability(

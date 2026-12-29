@@ -131,35 +131,27 @@ print(model.smooth_table())
 ```text
                               edf     ref_df        chi2       p_value                                      sp  n_coef
 term
-s(age)                   5.519717   6.744572  136.353376  0.000000e+00                             5067.011196      19
-s(season)                4.477139   8.000000  195.679920  0.000000e+00                              929.347568       8
-te(latitude,longitude)  14.490286  18.072923  137.210242  0.000000e+00  [64.20006506427788, 64.38448198872794]      24
-s(manufacturer)         17.022545  19.000000  209.321792  2.134293e-12                               16.722403      20
+s(age)                   5.519717   6.744572  136.353376  2.687600e-24                             5067.011196      19
+s(season)                4.477139   8.000000  195.679920  1.073524e-42                              929.347568       8
+te(latitude,longitude)  14.490286  18.072923  137.210242  2.543834e-20  [64.20006506420849, 64.38448198868335]      24
+s(manufacturer)         17.022545  19.000000  209.321792  5.389220e-38                               16.722403      20
 ```
 
 [`smooth_table`][glum.GeneralizedAdditiveRegressor.smooth_table] has one row per smooth term:
 
 - `n_coef` is the number of coefficients of the term. The age smooth has 19, one fewer than `k` because of the centering constraint. The tensor product smooth uses 5 basis functions per covariate by default and all $5 \times 5 = 25$ products of them, minus one for centering. The random effect has one coefficient per manufacturer.
 - `edf` is the effective degrees of freedom. The age smooth uses about 5.5 of its 19 coefficients, so the curve is nonlinear but much smoother than it could be. The seasonal smooth uses about 4.5 of 8 and the geographic surface about 14.5 of 24. The manufacturer effect uses 17 of 20, which means that the estimates are shrunk somewhat toward zero (see [below](#random-effects)).
-- `chi2` and `p_value` test whether the term has no effect at all, and `ref_df` is the reference degrees of freedom of that test. All four terms are clearly significant here. A p-value of 0 means that it is smaller than the floating point precision. The p-values are approximate and tend to be somewhat too small because they ignore that the smoothing parameters were estimated, so be careful with borderline values. For families with an estimated dispersion, such as the normal or gamma, the table shows an `F` statistic instead of `chi2`.
+- `chi2` and `p_value` test whether the term has no effect at all, and `ref_df` is the reference degrees of freedom of that test. All four terms are clearly significant here. The p-values are approximate and tend to be somewhat too small because they ignore that the smoothing parameters were estimated, so be careful with borderline values. For families with an estimated dispersion, such as the normal or gamma, the table shows an `F` statistic instead of `chi2`.
 - `sp` is the estimated smoothing parameter. The tensor product smooth has two, one per covariate. The scale depends on the basis and the data, so the values are hard to interpret on their own, but you can use them to [fix the smoothing parameters](#how-the-smoothing-parameters-are-chosen) in a later fit. For a random effect, `sp` determines the variance of the effects.
 
 The usual GLM output is available as well. [`coef_table`][glum.GeneralizedLinearRegressor.coef_table] lists the individual coefficients with standard errors, and `predict` returns expected claim counts for new data. The information criteria (`aic`, `bic`) are based on the effective degrees of freedom, not on the number of coefficients.
 
 ## The estimated effects
 
-The individual coefficients of a smooth are hard to interpret, so we look at the curve instead. [`partial_effect`][glum.GeneralizedAdditiveRegressor.partial_effect] evaluates one smooth term at the rows of a data frame and returns its contribution to the linear predictor (`fit`) and the standard error (`se`). The data frame must contain all covariates of the formula, but only those of the requested term affect the result. We can therefore set the other covariates to arbitrary reference values:
+The individual coefficients of a smooth are hard to interpret, so we look at the curve instead. [`partial_effect`][glum.GeneralizedAdditiveRegressor.partial_effect] evaluates one smooth term at the rows of a data frame and returns its contribution to the linear predictor (`fit`) and the standard error (`se`). The data frame only needs the covariates of that term:
 
 ```python
-reference = {
-    "age": 50.0,
-    "season": 0.0,
-    "latitude": 51.0,
-    "longitude": 10.5,
-    "manufacturer": "m00",
-}
-grid = pd.DataFrame(reference, index=range(8))
-grid["age"] = [18, 20, 25, 35, 50, 65, 75, 85]
+grid = pd.DataFrame({"age": [18, 20, 25, 35, 50, 65, 75, 85]})
 effect = model.partial_effect(grid, "s(age)").set_index(grid["age"])
 effect["lower"] = effect["fit"] - 1.96 * effect["se"]
 effect["upper"] = effect["fit"] + 1.96 * effect["se"]
@@ -184,7 +176,7 @@ age
 
 Since the model uses a log link, the effects are on the log scale, and their exponential is a multiplicative factor on the claim rate. Holding the other covariates fixed, an 18-year-old driver has about 1.58 times the claim rate of a driver with an average age effect, and a 50-year-old about 0.84 times. `lower` and `upper` are pointwise 95% confidence intervals. They contain the truth at all of these ages except 18. The true effect is steep there, at the edge of the data, and the penalty flattens it a little. As mentioned above, the intervals have the right coverage on average, but not necessarily at every point.
 
-Next, we plot the effects over the whole range. The plotting code is in a small helper module, [`plotting.py`](https://github.com/Quantco/glum/blob/main/docs/tutorials/generalized_additive_models/plotting.py), which calls `partial_effect` on a fine grid and draws the estimate with a 95% band:
+Next, we plot the effects over the whole range. For a quick look at a term, use [`plot_partial_effect`][glum.GeneralizedAdditiveRegressor.plot_partial_effect], as in `model.plot_partial_effect(df, "s(age)")`. Here, we also want to show the true effects, so the plotting code is in a small helper module, [`plotting.py`](https://github.com/Quantco/glum/blob/main/docs/tutorials/generalized_additive_models/plotting.py), which calls `partial_effect` on a fine grid and draws the estimate with a 95% band:
 
 ```python
 from plotting import (
@@ -197,7 +189,6 @@ from plotting import (
 plot_smooth_effects(
     model,
     df,
-    reference,
     panels=[
         ("age", np.linspace(18, 85, 200), true_age_effect, "Driver age"),
         ("season", np.linspace(0, 1, 200), true_season_effect, "Season (fraction of the year)"),
@@ -211,13 +202,12 @@ The blue lines are the estimates, the shaded areas are the 95% bands, and the da
 
 ## Geographic effects
 
-We plot the tensor product smooth as a map. `plot_surface` evaluates `te(latitude,longitude)` on a grid of coordinates, with the other covariates at their reference values:
+We plot the tensor product smooth as a map. `plot_surface` evaluates `te(latitude,longitude)` on a grid of coordinates:
 
 ```python
 plot_surface(
     model,
     df,
-    reference,
     "te(latitude,longitude)",
     x=("longitude", np.linspace(6, 15, 100), "Longitude"),
     y=("latitude", np.linspace(47, 55, 100), "Latitude"),
@@ -250,7 +240,7 @@ For a Poisson model, the dispersion `scale_` is 1. The estimate of 0.25 is a lit
 We can also use `partial_effect` to get the estimated effect of each manufacturer:
 
 ```python
-plot_random_effects(model, df, reference, "manufacturer", manufacturer_effect)
+plot_random_effects(model, df, "manufacturer", manufacturer_effect)
 ```
 
 ![png](generalized_additive_models_files/output_2.png)
@@ -285,7 +275,7 @@ contrasts = [
     ("REML", model.smooth_table().loc["s(age)", "sp"], model),
     ("Too smooth", 1e8, fit_with_age_sp(1e8)),
 ]
-plot_reml_profile(sp_grid, scores, contrasts, df, reference, true_age_effect)
+plot_reml_profile(sp_grid, scores, contrasts, df, true_age_effect)
 ```
 
 ![png](generalized_additive_models_files/output_3.png)

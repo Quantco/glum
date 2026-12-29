@@ -567,7 +567,15 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         n_penalties = sum(len(t.penalties) for t in terms)
         given: list[Optional[float]] = [None] * n_penalties
         if isinstance(self.sp, Mapping):
-            known = {t.label for t in terms} | {t.expression for t in terms}
+            labels = [t.label for t in terms]
+            ambiguous = {k for k in self.sp if labels.count(k) > 1}
+            ambiguous -= {t.expression for t in terms}
+            if ambiguous:
+                raise ValueError(
+                    f"sp refers to labels of several terms: {sorted(ambiguous)}. Use "
+                    "their formula expressions instead."
+                )
+            known = set(labels) | {t.expression for t in terms}
             unknown = set(self.sp) - known
             if unknown:
                 raise ValueError(
@@ -844,11 +852,12 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         Parameters
         ----------
         X : DataFrame
-            Data at which to evaluate the term.
+            Data at which to evaluate the term. Only the variables of this term
+            are needed.
         term : str
             The term's label (`"s(x1)"`, `"s(x1):g2a"`, `"te(x1,x2)"`) or its
-            formula expression. For a factor `by` smooth given by its
-            expression, the contributions of all levels are added.
+            formula expression, such as `"s(x1, k=20)"`. For a factor `by` smooth
+            given by its expression, the contributions of all levels are added.
         include_intercept : bool
             Include the uncertainty of the intercept in the standard errors
             (mgcv's `seWithMean`). The returned fit never includes the
@@ -861,16 +870,18 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             `covariance_matrix_`: the Bayesian covariance matrix, or a robust
             one if the model was fitted with `robust=True` or `clusters`.
         """
-        selected = [t for t in self.smooth_terms_ if term in (t.label, t.expression)]
-        if not selected:
-            labels = [t.label for t in self.smooth_terms_]
-            raise ValueError(f"Unknown smooth term {term!r}; available: {labels}.")
+        selected = self._find_smooth_terms(term)
         columns = np.concatenate([t.columns for t in selected])
-        Xm = self._convert_from_df(X, context=capture_context(context))
+        # Only evaluate the term itself, so that X does not need the variables of
+        # the other terms.
+        spec = self._smooth_model_spec(selected[0].expression)
+        Xm = spec.get_model_matrix(X, context=_merge_context(capture_context(context)))
+        position = {name: i for i, name in enumerate(spec.structure[0].columns)}
+        rows = [position[self.feature_names_[column]] for column in columns]
         offset = int(self.fit_intercept)
         Vp = np.asarray(self.covariance_matrix_)
         selector = np.zeros((Xm.shape[1], len(columns)))
-        selector[columns, np.arange(len(columns))] = 1.0
+        selector[rows, np.arange(len(columns))] = 1.0
         Xt = _matmat(Xm, selector)
         V = Vp[np.ix_(columns + offset, columns + offset)]
         fit = Xt @ self.coef_[columns]
@@ -881,6 +892,87 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         se = np.sqrt(np.einsum("ij,jk,ik->i", Xt, V, Xt))
         index = X.index if isinstance(X, pd.DataFrame) else None
         return pd.DataFrame({"fit": fit, "se": se}, index=index)
+
+    def _find_smooth_terms(self, term: str) -> list[SmoothTerm]:
+        # The terms with this label or expression, which must belong to a single
+        # expression of the formula.
+        by_expression = [t for t in self.smooth_terms_ if t.expression == term]
+        if by_expression:
+            return by_expression
+        selected = [t for t in self.smooth_terms_ if t.label == term]
+        if not selected:
+            labels = [t.label for t in self.smooth_terms_]
+            raise ValueError(f"Unknown smooth term {term!r}; available: {labels}.")
+        if len(selected) > 1:
+            expressions = [t.expression for t in selected]
+            raise ValueError(
+                f"Several smooth terms have the label {term!r}. Use one of the "
+                f"expressions {expressions} instead."
+            )
+        return selected
+
+    def _smooth_model_spec(self, expression: str):
+        # The model spec restricted to a single smooth term.
+        terms = [
+            entry.term
+            for entry in self.X_model_spec_.structure
+            if any(
+                factor.factor.expr == expression
+                for scoped_term in entry.scoped_terms
+                for factor in scoped_term.factors
+            )
+        ]
+        return self.X_model_spec_.subset(terms)
+
+    def plot_partial_effect(
+        self,
+        X,
+        term: str,
+        *,
+        ax=None,
+        n_grid: int = 200,
+        context: Optional[Union[int, Mapping[str, Any]]] = None,
+    ):
+        """Plot the contribution of one smooth term to the linear predictor.
+
+        Smooths of one covariate are drawn as curves with pointwise 95% bands, one
+        per level for a factor `by` variable given by the term's expression. Random
+        effects are drawn as points with 95% intervals, and tensor product smooths
+        of two covariates as filled contours. This method needs matplotlib.
+
+        Parameters
+        ----------
+        X : DataFrame
+            Data that determine the range of the covariates, usually the training
+            data. Only the variables of this term are needed.
+        term : str
+            The term's label or its formula expression, as in
+            [`partial_effect`][glum.GeneralizedAdditiveRegressor.partial_effect].
+        ax : matplotlib.axes.Axes, optional
+            The axes to draw on. Uses the current axes if absent.
+        n_grid : int, optional (default=200)
+            Number of values at which a curve is evaluated. Contours use at most
+            100 values per covariate.
+        context : int or mapping, optional
+            Additional context for evaluating the formula.
+
+        Returns
+        -------
+        matplotlib.axes.Axes
+        """
+        from ._gam_plot import plot_partial_effect
+
+        selected = self._find_smooth_terms(term)
+        spec = self._smooth_model_spec(selected[0].expression)
+        return plot_partial_effect(
+            self,
+            X,
+            selected,
+            data_variables={str(v) for v in spec.required_variables},
+            ax=ax,
+            n_grid=n_grid,
+            context=capture_context(context),
+        )
 
     def smooth_table(self) -> pd.DataFrame:
         """Summary of the smooth terms, like the smooth table of mgcv's `summary.gam`.
@@ -895,6 +987,11 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
 
         Notes
         -----
+        Smoothing parameters are estimated up to a value of `exp(15)` (about
+        3.3 million). A smoothing parameter at this bound means that the penalty
+        removed everything that it acts on: the smooth is a straight line for the
+        default basis, and zero for random effects.
+
         The p-values are approximate. Smooths with an unpenalized null space
         use the test of Wood (2013a). Fully penalized smooths (random effects
         and smooths with `select=True`) use the test of Wood (2013b). They
@@ -951,7 +1048,7 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             )
         return pd.DataFrame(rows).set_index("term")
 
-    def _get_info_criteria(self, crit, X, y, sample_weight=None, context=None):
+    def _get_info_criteria(self, crit, X, y=None, sample_weight=None, context=None):
         # The log likelihood of the training data is computed in `fit`, where the
         # offset and the sample weights are known. The data are only used to check
         # that they can be the training data.

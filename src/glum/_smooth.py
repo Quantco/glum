@@ -9,6 +9,7 @@ natural and cyclic cubic regression splines and tensor products of them
 conventions are checked against mgcv's output.
 """
 
+import ast
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
@@ -34,7 +35,7 @@ class SmoothTerm:
     Attributes
     ----------
     label : str
-        Label, e.g. `"s(x1)"`, `"s(x1):g2a"` or `"te(x1,x2)"`.
+        Label, e.g. `"s(x1)"`, `"s(log(x1))"`, `"s(x1):g2a"` or `"te(x1,x2)"`.
     expression : str
         The formula expression that created the term, e.g. `"s(x1, k=20)"`.
     columns : numpy.ndarray
@@ -52,6 +53,12 @@ class SmoothTerm:
         Basis type.
     edf : float or None
         Effective degrees of freedom of the term (after fitting).
+    variables : tuple of str
+        The covariates as written in the formula, e.g. `("x1",)` or
+        `("log(x1)",)`.
+    by, by_level : str or None, and object
+        The `by` variable as written in the formula and, for a factor, the level
+        that this smooth belongs to (`None` for numeric `by` variables).
     column_keys : tuple of str
         The keys under which the formula transform returns the term's columns
         (empty for random effects).
@@ -68,6 +75,8 @@ class SmoothTerm:
     variables: tuple[str, ...] = ()
     raw_to_absorbed: Optional[np.ndarray] = None
     edf: Optional[float] = None
+    by: Optional[str] = None
+    by_level: Any = None
     column_keys: tuple[str, ...] = ()
 
 
@@ -682,10 +691,22 @@ SMOOTH_TRANSFORMS: dict[str, Any] = {"s": s, "te": te}
 # Collecting smooth terms after materialization
 
 
-def _short_label(state: dict) -> str:
-    if state["kind"] == "te":
-        return "te(" + ",".join(state["variables"]) + ")"
-    return "s(" + ",".join(state["variables"]) + ")"
+def _covariates(expr: str, state: dict) -> tuple[tuple[str, ...], Optional[str]]:
+    # The covariates and the `by` variable as written in the formula. The names of
+    # the evaluated data are not enough: `log(x)` may have none, or that of `x`.
+    names, by = tuple(state["variables"]), state.get("by_name")
+    try:
+        call = ast.parse(expr, mode="eval").body
+    except SyntaxError:
+        # For example, column names quoted with backticks.
+        return names, by
+    if not isinstance(call, ast.Call) or len(call.args) != len(names):
+        return names, by
+    names = tuple(ast.unparse(arg) for arg in call.args)
+    for keyword in call.keywords:
+        if keyword.arg == "by" and by is not None:
+            by = ast.unparse(keyword.value)
+    return names, by
 
 
 def collect_smooth_terms(model_spec, feature_names: Sequence[str]) -> list[SmoothTerm]:
@@ -713,9 +734,12 @@ def collect_smooth_terms(model_spec, feature_names: Sequence[str]) -> list[Smoot
             )
         expr, state = smooth_factors[0]
         columns = np.array([position[c] for c in column_names], dtype=int)
-        label = _short_label(state)
+        variables, by = _covariates(expr, state)
+        label = f"{state['kind']}({','.join(variables)})"
         if state["bs"] == "re":
-            terms.append(_smooth_term(label, expr, columns, state, keys=None))
+            terms.append(
+                _smooth_term(label, expr, columns, state, variables, by, keys=None)
+            )
             continue
         all_keys = _output_keys(state)
         if state.get("by_kind") == "factor":
@@ -725,18 +749,25 @@ def collect_smooth_terms(model_spec, feature_names: Sequence[str]) -> list[Smoot
                 n_kept = len(_without_dropped(dict.fromkeys(keys), state))
                 terms.append(
                     _smooth_term(
-                        f"{label}:{state['by_name']}{level}",
+                        f"{label}:{by}{level}",
                         expr,
                         columns[start : start + n_kept],
                         state,
+                        variables,
+                        by,
                         keys=keys,
+                        by_level=level,
                     )
                 )
                 start += n_kept
         else:
             if state.get("by_kind") == "numeric":
-                label = f"{label}:{state['by_name']}"
-            terms.append(_smooth_term(label, expr, columns, state, keys=all_keys[0]))
+                label = f"{label}:{by}"
+            terms.append(
+                _smooth_term(
+                    label, expr, columns, state, variables, by, keys=all_keys[0]
+                )
+            )
     return terms
 
 
@@ -745,7 +776,10 @@ def _smooth_term(
     expr: str,
     columns: np.ndarray,
     state: dict,
+    variables: tuple[str, ...],
+    by: Optional[str],
     keys: Optional[list[str]],
+    by_level: Any = None,
 ) -> SmoothTerm:
     # `keys` are the keys of all columns of the term, including any deleted
     # for identifiability (see `drop_smooth_columns`).
@@ -771,7 +805,9 @@ def _smooth_term(
         null_space_dim=penalties[0].shape[0] - rank,
         sp=list(state["sp"]) if state["sp"] else [None] * len(penalties),
         bs=state["bs"],
-        variables=tuple(state["variables"]),
+        variables=variables,
+        by=by,
+        by_level=by_level,
         raw_to_absorbed=Z,
         column_keys=tuple(kept_keys),
     )

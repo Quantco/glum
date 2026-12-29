@@ -3145,7 +3145,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
     def aic(
         self,
         X: ArrayLike,
-        y: VectorLike,
+        y: Optional[VectorLike] = None,
         sample_weight: Optional[ArrayLike] = None,
         *,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
@@ -3163,8 +3163,9 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         X : {array-like, sparse matrix}, shape (n_samples, n_features)
             Same data as used in 'fit'
 
-        y : array-like, shape (n_samples,)
-            Same data as used in 'fit'
+        y : array-like, shape (n_samples,), optional
+            Same data as used in 'fit'. Not needed if the model was fitted with a
+            two-sided formula.
 
         sample_weight : array-like, shape (n_samples,), optional (default=None)
             Same data as used in 'fit'
@@ -3182,7 +3183,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
     def aicc(
         self,
         X: ArrayLike,
-        y: VectorLike,
+        y: Optional[VectorLike] = None,
         sample_weight: Optional[ArrayLike] = None,
         *,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
@@ -3202,8 +3203,9 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         X : {array-like, sparse matrix}, shape (n_samples, n_features)
             Same data as used in 'fit'
 
-        y : array-like, shape (n_samples,)
-            Same data as used in 'fit'
+        y : array-like, shape (n_samples,), optional
+            Same data as used in 'fit'. Not needed if the model was fitted with a
+            two-sided formula.
 
         sample_weight : array-like, shape (n_samples,), optional (default=None)
              Same data as used in 'fit'
@@ -3227,7 +3229,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
     def bic(
         self,
         X: ArrayLike,
-        y: VectorLike,
+        y: Optional[VectorLike] = None,
         sample_weight: Optional[ArrayLike] = None,
         *,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
@@ -3246,8 +3248,9 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         X : {array-like, sparse matrix}, shape (n_samples, n_features)
             Same data as used in 'fit'
 
-        y : array-like, shape (n_samples,)
-            Same data as used in 'fit'
+        y : array-like, shape (n_samples,), optional
+            Same data as used in 'fit'. Not needed if the model was fitted with a
+            two-sided formula.
 
         sample_weight : array-like, shape (n_samples,), optional (default=None)
              Same data as used in 'fit'
@@ -3266,7 +3269,7 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         self,
         crit: str,
         X: ArrayLike,
-        y: VectorLike,
+        y: Optional[VectorLike] = None,
         sample_weight: Optional[ArrayLike] = None,
         context: Optional[Union[int, Mapping[str, Any]]] = None,
     ):
@@ -3275,6 +3278,14 @@ class GeneralizedLinearRegressor(GeneralizedLinearRegressorBase):
         context_: Optional[Mapping[str, Any]] = capture_context(context)
 
         if not hasattr(self, "_info_criteria"):
+            if y is None:
+                if not hasattr(self, "y_model_spec_"):
+                    raise ValueError(
+                        "y is required unless the model was fitted with a two-sided "
+                        "formula."
+                    )
+                y_matrix: Any = self.y_model_spec_.get_model_matrix(X, context=context_)
+                y = y_matrix.toarray().ravel()
             self._compute_information_criteria(X, y, sample_weight, context=context_)
 
         if (
