@@ -294,13 +294,109 @@ The left panel shows the REML criterion as a function of the smoothing parameter
 
 In the actual fit, there is no grid. REML searches for the minimum over all smoothing parameters jointly.
 
+## Penalized splines in a GLM
+
+`GeneralizedAdditiveRegressor` is the right choice for most models with smooth terms. However, it does not support L1 penalties. If you want to select among many other features with a lasso while keeping a smooth effect, you can add a penalized spline to a [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor] yourself. A smooth is just a set of columns with a quadratic penalty, and `P2` accepts any such penalty as a matrix.
+
+As an example, we add 30 candidate features to the portfolio, of which only the first three affect the claim rate. To keep the example short, we leave season, location and manufacturer out of the model.
+
+[`basis_and_penalty`][glum.basis_and_penalty] constructs the same basis and penalty matrix as `s(age, k=20)` in a formula:
+
+```python
+from scipy.linalg import block_diag
+
+from glum import GeneralizedLinearRegressor, basis_and_penalty
+
+n_candidates = 30
+candidates = rng.normal(size=(n, n_candidates))
+candidate_effects = np.zeros(n_candidates)
+candidate_effects[:3] = [0.2, -0.15, 0.1]
+claims = rng.poisson(df["exposure"] * np.exp(eta + candidates @ candidate_effects))
+
+basis, S = basis_and_penalty(df["age"], k=20)
+X = np.column_stack([basis(df["age"]), candidates])
+n_basis = S.shape[0]
+print(X.shape, S.shape)
+```
+
+```text
+(50000, 49) (19, 19)
+```
+
+`basis` is a function that turns ages into the 19 columns of the smooth, and `S` is the penalty matrix for their coefficients. Next, we set up the two penalties. The smooth only gets the quadratic penalty, and the candidate features only get the L1 penalty:
+
+```python
+sp_age = estimated_sp["s(age)"][0]
+lasso = 0.003
+
+glm = GeneralizedLinearRegressor(
+    family="poisson",
+    alpha=1,
+    l1_ratio=0.5,
+    P1=2 * lasso * np.concatenate([np.zeros(n_basis), np.ones(n_candidates)]),
+    P2=2 * block_diag(sp_age * S / n, np.zeros((n_candidates, n_candidates))),
+)
+glm.fit(X, claims, offset=np.log(df["exposure"]))
+
+candidate_coefs = pd.Series(glm.coef_[n_basis:])
+print(candidate_coefs[candidate_coefs != 0].round(3))
+```
+
+```text
+0     0.164
+1    -0.100
+2     0.047
+3     0.003
+28   -0.003
+dtype: float64
+```
+
+The lasso sets 25 of the 30 coefficients to exactly zero. It keeps the three features that matter and two others with coefficients close to zero. The three relevant coefficients are shrunk toward zero from their true values of 0.2, -0.15 and 0.1, as is usual for a lasso. We picked the strength of the L1 penalty by hand here; in practice, you would choose it by cross-validation.
+
+Two details of the scaling matter here:
+
+- glum divides the deviance by the sum of the sample weights, which is `n` here. A smoothing parameter on the scale of `GeneralizedAdditiveRegressor` (and mgcv) therefore has to be divided by `n` as well.
+- glum multiplies `P1` by `alpha * l1_ratio` and `P2` by `alpha * (1 - l1_ratio)`. With `alpha=1` and `l1_ratio=0.5`, the factors of 2 cancel this. Without an L1 penalty, use `alpha=1` and `P2=sp * S / n`.
+
+To predict or to plot the smooth, evaluate the same `basis` at the new values. Do not call `basis_and_penalty` again on the new data: that would place the knots and center the columns differently, so the columns would no longer match the coefficients.
+
+```python
+ages = np.array([18, 20, 25, 35, 50, 65, 75, 85])
+age_effect = pd.DataFrame(
+    {
+        "fit": basis(ages) @ glm.coef_[:n_basis],
+        "truth": true_age_effect(ages) - true_age_effect(df["age"]).mean(),
+    },
+    index=pd.Index(ages, name="age"),
+)
+print(age_effect.round(3))
+```
+
+```text
+       fit  truth
+age
+18   0.559  0.631
+20   0.440  0.454
+25   0.177  0.165
+35  -0.094 -0.073
+50  -0.146 -0.154
+65   0.017 -0.056
+75   0.054  0.132
+85  -0.043 -0.058
+```
+
+The smooth recovers the steep decline for young drivers and the low claim rate around age 50. The bump around age 75 is flatter than the true one. The estimates differ from those of the GAM above because we simulated new claims.
+
+The price for this flexibility is that you have to choose the smoothing parameter yourself. We reused the REML estimate from the GAM above. With a single spline and no L1 penalty, you can also choose it by cross-validation: pass `P2=S` to [`GeneralizedLinearRegressorCV`][glum.GeneralizedLinearRegressorCV] with `l1_ratio=0`, and `alpha` takes the role of `sp / n`. With several splines, this scales all of their penalties by the same factor, so a GAM is usually the better tool.
+
+If the model only has L2 penalties, `covariance_matrix(..., penalized=True)` returns the same kind of Bayesian covariance matrix that the GAM uses. For another example, which builds the penalty matrix by hand, see Matt Mills' post on [penalized splines with glum](https://statmills.com/2023-11-20-Penalized_Splines_Using_glum/).
+
 ## Further options
 
 - There are other types of smooths. Use `bs='cr'` for cubic regression splines, and `by=` for a separate smooth per level of a factor or for a smooth that varies the slope of another covariate. `select=True` adds an extra penalty that can remove a term entirely. `te()` also accepts three or more covariates. Terms may overlap, so you can use `s(latitude) + s(longitude) + te(latitude, longitude)` to separate the main effects from the interaction. See [`GeneralizedAdditiveRegressor`][glum.GeneralizedAdditiveRegressor] for details.
 - You can add parametric terms, such as `C(vehicle_brand)` or `log(density)`, to the formula as usual. Use `alpha` to add a ridge penalty to them.
 - All families and links of [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor] are supported, as are sample weights, offsets, and robust or clustered standard errors.
 - For large data sets, `optimizer='perf'` estimates the smoothing parameters by performance iteration, which needs a single pass over the data per iteration. With 4.4 million insurance policies and twelve smooths, this takes about half a minute instead of a few minutes, and the fit is practically the same. Like mgcv's `bam`, it approximates the REML estimate for families other than the Gaussian.
-- To use a single penalized spline inside a [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor], for example together with L1 penalties on other features, build its basis and penalty with [`basis_and_penalty`][glum.basis_and_penalty].
 
 ## References
 
