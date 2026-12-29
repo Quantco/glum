@@ -1,5 +1,6 @@
 import gzip
 import json
+import pickle
 from functools import cache
 from pathlib import Path
 
@@ -9,7 +10,11 @@ import pandas as pd
 import pytest
 import tabmat as tm
 
-from glum import basis_and_penalty
+from glum import (
+    GeneralizedAdditiveRegressor,
+    GeneralizedLinearRegressor,
+    basis_and_penalty,
+)
 from glum._smooth import SMOOTH_TRANSFORMS, collect_smooth_terms
 
 REFERENCE_DIR = Path(__file__).parent / "gam_reference"
@@ -51,8 +56,8 @@ def test_basis_and_penalty_raw(case):
     ref = _load(case)
     covariate, kwargs = BASIS_CASES[case]
     x = _data()[covariate].to_numpy()[: ref["n"]]
-    X, S = basis_and_penalty(x, constraint=False, scale_penalty=False, **kwargs)
-    np.testing.assert_allclose(X, np.asarray(ref["raw"]["X"]), atol=1e-12)
+    basis, S = basis_and_penalty(x, constraint=False, scale_penalty=False, **kwargs)
+    np.testing.assert_allclose(basis(x), np.asarray(ref["raw"]["X"]), atol=1e-12)
     np.testing.assert_allclose(S, np.asarray(ref["raw"]["S"]), rtol=1e-10, atol=1e-10)
 
 
@@ -61,12 +66,67 @@ def test_basis_and_penalty_absorbed_and_scaled(case):
     ref = _load(case)
     covariate, kwargs = BASIS_CASES[case]
     x = _data()[covariate].to_numpy()[: ref["n"]]
-    X, S = basis_and_penalty(x, **kwargs)
-    np.testing.assert_allclose(X, np.asarray(ref["absorbed"]["X"]), atol=1e-12)
+    basis, S = basis_and_penalty(x, **kwargs)
+    np.testing.assert_allclose(basis(x), np.asarray(ref["absorbed"]["X"]), atol=1e-12)
     S_ref = np.asarray(ref["scaled"]["S"])
     np.testing.assert_allclose(S, S_ref, rtol=1e-9, atol=1e-9 * np.abs(S_ref).max())
     assert (
         np.linalg.matrix_rank(S, tol=1e-8 * np.abs(S).max()) == ref["absorbed"]["rank"]
+    )
+
+
+@pytest.mark.parametrize("case", BASIS_CASES)
+def test_basis_and_penalty_new_data(case):
+    # The basis must keep the training knots and constraint on new data,
+    # including outside the training range and after pickling.
+    ref = _load(case)
+    covariate, kwargs = BASIS_CASES[case]
+    x = _data()[covariate].to_numpy()[: ref["n"]]
+    basis, _ = basis_and_penalty(x, **kwargs)
+    basis = pickle.loads(pickle.dumps(basis))
+    newdata = pd.read_csv(REFERENCE_DIR / "newdata.csv")
+    np.testing.assert_allclose(
+        basis(newdata[covariate]), np.asarray(ref["newdata_X_absorbed"]), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        basis(ref["extrapolation_x"]),
+        np.asarray(ref["extrapolation_X_absorbed"]),
+        atol=1e-10,
+    )
+
+
+def test_basis_and_penalty_glm_matches_gam():
+    # A GLM with the basis and penalty reproduces the GAM with the same
+    # smoothing parameter, also for predictions on a few new values. Adding an
+    # L1 penalty with l1_ratio=0.5 only requires doubling the penalties.
+    rng = np.random.default_rng(0)
+    n = 500
+    df = pd.DataFrame({"x": rng.uniform(0, 1, n)})
+    df["y"] = rng.poisson(np.exp(np.sin(2 * np.pi * df["x"])))
+    new = pd.DataFrame({"x": [0.1, 0.35, 0.8]})
+    sp = 2.0
+    gam = GeneralizedAdditiveRegressor(
+        formula="y ~ s(x)",
+        family="poisson",
+        smoothing="fixed",
+        sp=[sp],
+        gradient_tol=1e-9,
+    ).fit(df)
+    basis, S = basis_and_penalty(df["x"])
+    ridge = GeneralizedLinearRegressor(
+        family="poisson", alpha=1, P2=sp * S / n, gradient_tol=1e-9
+    ).fit(basis(df["x"]), df["y"])
+    np.testing.assert_allclose(ridge.predict(basis(new["x"])), gam.predict(new))
+    elastic_net = GeneralizedLinearRegressor(
+        family="poisson",
+        alpha=1,
+        l1_ratio=0.5,
+        P1=np.zeros(S.shape[0]),
+        P2=2 * sp * S / n,
+        gradient_tol=1e-9,
+    ).fit(basis(df["x"]), df["y"])
+    np.testing.assert_allclose(
+        elastic_net.predict(basis(new["x"])), gam.predict(new), rtol=1e-6
     )
 
 

@@ -9,7 +9,7 @@ natural and cyclic cubic regression splines and tensor products of them
 conventions are checked against mgcv's output.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
@@ -812,6 +812,18 @@ def drop_smooth_columns(
 # Public helper
 
 
+@dataclass(frozen=True)
+class _SplineBasis:
+    """A spline basis with fixed knots and constraint, callable on new data."""
+
+    marginal: dict
+    Z: Optional[np.ndarray]
+
+    def __call__(self, x) -> np.ndarray:
+        X = _marginal_basis(self.marginal, _to_numpy(x))
+        return X if self.Z is None else X @ self.Z
+
+
 def basis_and_penalty(
     x,
     bs: str = "ps",
@@ -819,18 +831,19 @@ def basis_and_penalty(
     m: Optional[Union[int, Sequence[int]]] = None,
     constraint: bool = True,
     scale_penalty: bool = True,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute a smooth basis and its penalty matrix for an array.
+) -> tuple[Callable[[Any], np.ndarray], np.ndarray]:
+    """Construct a spline basis and its penalty matrix from training data.
 
     This is what `s()` does inside a formula. It is useful with the array
     interface of [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor]:
-    pass the basis as features and the penalty (times a smoothing parameter)
-    as `P2`.
+    evaluate the basis to get the features and pass the penalty (times a
+    smoothing parameter) as `P2`.
 
     Parameters
     ----------
     x : array-like
-        The covariate.
+        The training values of the covariate. They determine the knots, the
+        constraint and the scale of the penalty.
     bs : str
         `"ps"` (P-splines), `"cr"` (cubic regression splines) or `"cc"`
         (cyclic cubic regression splines).
@@ -839,32 +852,40 @@ def basis_and_penalty(
     m : int or tuple of int, optional
         For `bs="ps"`: B-spline degree minus one and difference order.
     constraint : bool
-        Absorb the sum-to-zero constraint (one fewer column).
+        Absorb the constraint that the smooth sums to zero over the training
+        data (one fewer column).
     scale_penalty : bool
         Scale the penalty as mgcv does, so that smoothing parameters are
         comparable to mgcv's.
 
     Returns
     -------
-    tuple of numpy.ndarray
-        The basis (n, k') and the penalty (k', k').
+    basis : callable
+        `basis(x)` returns the features for the values `x`, an array with one
+        row per value and k' columns. The knots and the constraint are those of
+        the training data, so use the same `basis` for fitting and for
+        predicting on new data. It can be pickled along with the model.
+    penalty : numpy.ndarray
+        The penalty matrix (k', k').
 
     Examples
     --------
     The basis and penalty can be used to fit a penalized spline with
-    :class:`~glum.GeneralizedLinearRegressor`, for example to combine it with
-    L1 penalties on other features. glum divides the deviance by the sum of the
-    weights, so a smoothing parameter ``sp`` on mgcv's scale corresponds to
-    ``P2 = sp * S / n`` with ``alpha=1``. Pass ``penalized=True`` to
-    :meth:`~glum.GeneralizedLinearRegressor.covariance_matrix` to get standard
-    errors that account for the penalty.
+    [`GeneralizedLinearRegressor`][glum.GeneralizedLinearRegressor], for example
+    to combine it with L1 penalties on other features. glum divides the deviance
+    by the sum of the weights, so a smoothing parameter `sp` on mgcv's scale
+    corresponds to `P2 = sp * S / n` with `alpha=1` (and `l1_ratio=0`). Pass
+    `penalized=True` to
+    [`covariance_matrix`][glum.GeneralizedLinearRegressor.covariance_matrix] to
+    get standard errors that account for the penalty.
 
     >>> import numpy as np
     >>> from glum import GeneralizedLinearRegressor, basis_and_penalty
     >>> rng = np.random.default_rng(0)
     >>> x = rng.uniform(0, 1, 500)
     >>> y = np.sin(2 * np.pi * x) + rng.normal(0, 0.3, 500)
-    >>> X, S = basis_and_penalty(x, bs="ps", k=10)
+    >>> basis, S = basis_and_penalty(x, bs="ps", k=10)
+    >>> X = basis(x)
     >>> X.shape, S.shape
     ((500, 9), (9, 9))
     >>> sp = 1.0
@@ -872,14 +893,21 @@ def basis_and_penalty(
     >>> covariance = model.covariance_matrix(X, y, penalized=True)
     >>> covariance.shape
     (10, 10)
+
+    Use the same basis to predict on new data:
+
+    >>> model.predict(basis([0.25, 0.75])).shape
+    (2,)
     """
     x = _to_numpy(x)
     marginal = _make_marginal(x, bs, _default_k(bs, k, tensor=False), m)
-    X = _marginal_basis(marginal, x)
     S = _marginal_penalty(marginal)
-    if scale_penalty:
-        S = S / _penalty_scale(X, S)
-    if constraint:
-        Z = _sum_to_zero(X)
-        X, S = X @ Z, Z.T @ S @ Z
-    return X, (S + S.T) / 2
+    Z = None
+    if constraint or scale_penalty:
+        X = _marginal_basis(marginal, x)
+        if scale_penalty:
+            S = S / _penalty_scale(X, S)
+        if constraint:
+            Z = _sum_to_zero(X)
+            S = Z.T @ S @ Z
+    return _SplineBasis(marginal, Z), (S + S.T) / 2
