@@ -641,13 +641,19 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             factors, _ = _resolve_monotonic_constraints_from_model_spec(
                 self.X_model_spec_, {var: direction}
             )
-            constrained = {t.expression for t in smooth_by_variable.get(var, [])}
+            # The sign of a numeric by variable would determine the direction.
+            constrained = {
+                t.expression
+                for t in smooth_by_variable.get(var, [])
+                if t.by is None or t.by_level is not None
+            }
             unsupported = sorted((set(factors) & smooth_exprs) - constrained)
             if unsupported:
                 raise ValueError(
                     f"The monotonic constraint on {var!r} cannot be enforced for "
                     f"{', '.join(unsupported)}. Monotonic constraints are only "
-                    "supported for the covariate of s() with bs='ps'."
+                    "supported for the covariate of s() with bs='ps' and without a "
+                    "numeric by variable."
                 )
 
         rows = []
@@ -835,8 +841,10 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         n = int(np.count_nonzero(w))
         correction: float
         if clusters is not None:
+            # `_group_sum` needs consecutive integers.
+            _, clusters = np.unique(np.asarray(clusters), return_inverse=True)
             # Clusters without any weight do not carry any information.
-            n_groups = len(np.unique(np.asarray(clusters)[w > 0]))
+            n_groups = len(np.unique(clusters[w > 0]))
             grouped = _group_sum(clusters, gradient)
             meat = np.asarray(grouped.T @ grouped)
             correction = (n_groups / (n_groups - 1)) * (n - 1) / (n - self.edf_total_)
@@ -1571,9 +1579,13 @@ class _GamProblem:
         """REML criterion of the working linear model and its gradient.
 
         The working model regresses the working response z on the design with
-        the IRLS weights W. Given `G = X'WX`, `r = X'Wz` and `z'Wz`, its
-        penalized least squares fit is `b = (G + S)^{-1} r`, and the residual
-        sum of squares plus penalty is `Q = z'Wz - b'r`. The criterion is
+        the IRLS weights W. With the current coefficients `b0` and the working
+        residuals `e = z - X b0`, its penalized least squares fit is `b = b0 + d`
+        with `d = (G + S)^{-1} (r - S b0)`, `G = X'WX` and `r = X'We`. The
+        residual sum of squares plus penalty is
+        `Q = e'We - 2 d'r + d'Gd + b'Sb`. Unlike `z'Wz - b'X'Wz`, this does not
+        cancel if the working response is large relative to the residuals. The
+        criterion is
         `Q / (2 phi) + log|G + S| / 2 - log|S|_+ / 2` plus the terms in the
         dispersion, which is 1 for families with known dispersion and is
         otherwise profiled out as `Q / (n - p + rank(S))`. The gradient
@@ -1586,8 +1598,10 @@ class _GamProblem:
             factor = linalg.cho_factor(H)
         except linalg.LinAlgError:
             return np.inf, np.zeros_like(rho), None
-        b = linalg.cho_solve(factor, work["r"])
-        Q = max(work["zz"] - b @ work["r"], 1e-300)
+        d = linalg.cho_solve(factor, work["r"] - S @ work["b"])
+        b = work["b"] + d
+        rss = work["ee"] - 2 * d @ work["r"] + d @ work["G"] @ d
+        Q = max(rss + b @ S @ b, 1e-300)
         logdet_H = 2 * np.sum(np.log(np.abs(np.diag(factor[0]))))
         rank_S, logdet_S = self.logdet_penalty(sp)
         if self.known_scale:
@@ -1620,7 +1634,7 @@ class _GamProblem:
     def run_perf(self, sp: np.ndarray, max_iter: int, tol: float) -> tuple:
         """Performance iteration: alternate IRLS steps and REML for their working model.
 
-        Each step forms the working weights and response at the current
+        Each step forms the working weights and residuals at the current
         coefficients, computes the cross products of the working model in one
         pass over the data, and estimates the smoothing parameters of the
         working model by minimizing its REML criterion, which does not need
@@ -1631,22 +1645,22 @@ class _GamProblem:
         free = ~self.fixed
         intercept, beta = self.unstandardized(self._coef)
         b = np.concatenate([[intercept], beta]) if self.fit_intercept else beta
-        offset = 0.0 if self.offset is None else self.offset
         old, eta = self.penalized_deviance(b, sp)
         converged = False
         n_iter = 0
         for n_iter in range(1, max_iter + 1):
             mu = self.link.inverse(eta)
             W = self.fisher_weights(eta)
-            z = eta - offset + (self.y - mu) / self.link.inverse_derivative(eta)
-            Wz = W * z
-            r = self.X.transpose_matvec(Wz)
+            e = (self.y - mu) / self.link.inverse_derivative(eta)
+            We = W * e
+            r = self.X.transpose_matvec(We)
             if self.fit_intercept:
-                r = np.concatenate([[Wz.sum()], r])
+                r = np.concatenate([[We.sum()], r])
             work = {
                 "G": _safe_sandwich_dot(self.X, W, intercept=self.fit_intercept),
                 "r": r,
-                "zz": float(Wz @ z),
+                "ee": float(We @ e),
+                "b": b,
             }
             rho = np.log(sp)
 
@@ -1967,7 +1981,8 @@ class _LogLikelihood:
     """Log likelihood as a function of the fitted means and the dispersion.
 
     Prior weights are precision weights: the variance of observation `i` is
-    `phi * V(mu_i) / w_i`. For the normal, inverse Gaussian and gamma families,
+    `phi * V(mu_i) / w_i`. For families with known dispersion, they multiply the
+    log densities. For the normal, inverse Gaussian and gamma families,
     the dependence on the dispersion goes through the deviance and a few
     precomputed sums, so evaluating the log likelihood for many values of
     `phi` (when profiling the dispersion) is cheap. Observations with zero weight
@@ -2007,7 +2022,7 @@ class _LogLikelihood:
         elif isinstance(family, PoissonDistribution) or (
             isinstance(family, TweedieDistribution) and family.power == 1
         ):
-            self.constant = -np.sum(special.gammaln(y + 1))
+            self.constant = -np.sum(weights * special.gammaln(y + 1))
 
     def __call__(self, mu: np.ndarray, deviance: float, phi: float) -> float:
         family, y, w = self.family, self.y, self.weights
@@ -2033,7 +2048,7 @@ class _LogLikelihood:
         if isinstance(family, BinomialDistribution):
             mu = np.clip(mu, 1e-300, 1 - 1e-16)
             return float(np.sum(w * (y * np.log(mu) + (1 - y) * np.log1p(-mu))))
-        if np.allclose(w, w[0]):
+        if not _has_known_dispersion(family) and np.allclose(w, w[0]):
             return float(
                 family.log_likelihood(y, mu, sample_weight=None, dispersion=phi / w[0])
             )

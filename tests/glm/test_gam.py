@@ -928,7 +928,13 @@ def test_zero_weights_are_equivalent_to_omitting_rows(family, response, optimize
 
 @pytest.mark.parametrize(
     "formula",
-    ["y ~ s(x) + te(x, z)", "y ~ te(x, z)", "y ~ s(z, by=x)", "y ~ s(x) + s(z, by=x)"],
+    [
+        "y ~ s(x) + te(x, z)",
+        "y ~ te(x, z)",
+        "y ~ s(z, by=x)",
+        "y ~ s(x) + s(z, by=x)",
+        "y ~ s(x, by=z)",
+    ],
 )
 def test_unsupported_monotonic_smooths_raise(formula):
     model = GeneralizedAdditiveRegressor(
@@ -1255,3 +1261,66 @@ def test_plot_partial_effect_with_shared_labels():
     with pytest.raises(ValueError, match="Several smooth terms"):
         model.plot_partial_effect(df, "s(x)")
     plt.close("all")
+
+
+def test_monotonic_smooth_with_factor_by():
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ g + s(x, by=g)", monotonic_constraints={"x": "increasing"}
+    ).fit(df)
+    for level in "abc":
+        grid = pd.DataFrame({"x": np.linspace(0.01, 0.99, 50)})
+        grid["g"] = pd.Categorical([level] * 50, categories=df["g"].cat.categories)
+        assert np.all(np.diff(model.predict(grid)) >= -1e-8)
+
+
+@pytest.mark.parametrize("labels", [[10, 20, 30], [-1, 0, 5], ["u", "v", "w"]])
+def test_cluster_labels_are_arbitrary(labels):
+    df = _simulated()
+    codes = np.arange(len(df)) % 3
+    clusters = np.array(labels)[codes]
+    model = GeneralizedAdditiveRegressor(formula="y ~ s(x)")
+    expected = clone(model).fit(df, clusters=codes)
+    actual = clone(model).fit(df, clusters=clusters)
+    np.testing.assert_allclose(actual.covariance_matrix_, expected.covariance_matrix_)
+
+
+@pytest.mark.parametrize(
+    "formula, fit_intercept", [("y ~ s(x)", True), ("y ~ g + s(x) - 1", False)]
+)
+@pytest.mark.parametrize("shift", [1e4, 1e6, 1e7])
+def test_performance_iteration_with_large_mean(formula, fit_intercept, shift):
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(
+        formula=formula, optimizer="perf", fit_intercept=fit_intercept
+    )
+    expected = clone(model).fit(df)
+    actual = clone(model).fit(df.assign(y=df["y"] + shift))
+    assert actual.converged_
+    np.testing.assert_allclose(actual.edf_total_, expected.edf_total_, rtol=1e-3)
+    np.testing.assert_allclose(actual.sp_, expected.sp_, rtol=1e-2)
+    np.testing.assert_allclose(actual.scale_, expected.scale_, rtol=1e-4)
+
+
+@pytest.mark.parametrize("family", ["poisson", "binomial", "negative.binomial"])
+@pytest.mark.parametrize("constant", [True, False])
+def test_weights_of_count_families_are_equivalent_to_repeating_rows(family, constant):
+    rng = np.random.default_rng(1)
+    df = _simulated(n=500)
+    mu = np.exp(np.sin(6 * df["x"]))
+    df["y"] = rng.poisson(mu) if family != "binomial" else rng.binomial(1, mu / 3)
+    weights = np.full(len(df), 3)
+    if not constant:
+        weights[::2] = 1
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ s(x)",
+        family=family,
+        link="logit" if family == "binomial" else "log",
+    )
+    actual = clone(model).fit(df, sample_weight=weights)
+    # The identifiability constraint of the smooth depends on the rows, which slightly
+    # affects the REML criterion if the weights vary.
+    expected = clone(model).fit(df.loc[df.index.repeat(weights)])
+    np.testing.assert_allclose(actual.sp_, expected.sp_, rtol=1e-3)
+    np.testing.assert_allclose(actual.reml_score_, expected.reml_score_, rtol=1e-5)
+    np.testing.assert_allclose(actual.predict(df), expected.predict(df), rtol=1e-4)
