@@ -494,15 +494,25 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         self._num_weighted_obs = problem.n
         # Kept for the information criteria, which could not reproduce the fitted
         # means without the offset.
-        weighted = problem.weights > 0
-        self._log_likelihood = float(
-            self._family_instance.log_likelihood(  # type: ignore[attr-defined]
-                y[weighted],
-                result["mu"][weighted],
-                sample_weight=problem.weights[weighted],
-                dispersion=self.scale_,
+        mu = result["mu"]
+        if _has_known_dispersion(self._family_instance):
+            weighted = problem.weights > 0
+            self._log_likelihood = float(
+                self._family_instance.log_likelihood(  # type: ignore[attr-defined]
+                    y[weighted],
+                    mu[weighted],
+                    sample_weight=problem.weights[weighted],
+                    dispersion=self.scale_,
+                )
             )
-        )
+        else:
+            # The same precision-weighted likelihood as in the REML criterion.
+            deviance = self._family_instance.deviance(
+                y, mu, sample_weight=problem.weights
+            )
+            self._log_likelihood = problem.log_likelihood(
+                mu, float(deviance), self.scale_
+            )
         if self.robust or clusters is not None:
             self.covariance_matrix_ = self.covariance_matrix(
                 X_input,
@@ -641,12 +651,9 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
                 )
 
         rows = []
-        parametric = {}
         for var, direction in self.monotonic_constraints.items():
             sign = 1.0 if direction == "increasing" else -1.0
-            in_smooth = False
             for t in smooth_by_variable.get(var, []):
-                in_smooth = True
                 if t.bs != "ps":
                     raise ValueError(
                         f"Monotonic constraints are only supported for bs='ps' "
@@ -659,25 +666,23 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
                 full = np.zeros((block.shape[0], n_features))
                 full[:, t.columns] = block
                 rows.append(full)
-            if not in_smooth:
-                parametric[var] = direction
-        if parametric:
-            factor_constraints, dropped_first = (
-                _resolve_monotonic_constraints_from_model_spec(
-                    self.X_model_spec_, parametric
-                )
+        # A variable may enter through parametric terms in addition to its smooths.
+        factor_constraints, dropped_first = (
+            _resolve_monotonic_constraints_from_model_spec(
+                self.X_model_spec_, self.monotonic_constraints
             )
-            factor_constraints = {
-                f: d for f, d in factor_constraints.items() if f not in smooth_exprs
-            }
-            if factor_constraints:
-                A, _ = _build_monotonic_constraints(
-                    self.feature_names_,
-                    factor_constraints,
-                    separator=self.interaction_separator,
-                    dropped_first=dropped_first,
-                )
-                rows.append(A)
+        )
+        factor_constraints = {
+            f: d for f, d in factor_constraints.items() if f not in smooth_exprs
+        }
+        if factor_constraints:
+            A, _ = _build_monotonic_constraints(
+                self.feature_names_,
+                factor_constraints,
+                separator=self.interaction_separator,
+                dropped_first=dropped_first,
+            )
+            rows.append(A)
         A_ineq = np.vstack(rows)
         b_ineq = np.zeros(A_ineq.shape[0])
         return check_inequality_constraints(
@@ -830,7 +835,8 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
         n = int(np.count_nonzero(w))
         correction: float
         if clusters is not None:
-            n_groups = len(np.unique(clusters))
+            # Clusters without any weight do not carry any information.
+            n_groups = len(np.unique(np.asarray(clusters)[w > 0]))
             grouped = _group_sum(clusters, gradient)
             meat = np.asarray(grouped.T @ grouped)
             correction = (n_groups / (n_groups - 1)) * (n - 1) / (n - self.edf_total_)
@@ -1015,6 +1021,13 @@ class GeneralizedAdditiveRegressor(GeneralizedLinearRegressor):
             cols = t.columns + offset
             S = sum(lam * S_j for lam, S_j in zip(t.sp, t.penalties))
             blocks.append(PenaltyBlock(cols, S, t.bs == "re"))
+        # The ridge penalty on the parametric columns (zero if alpha=0).
+        smooth_columns = [b.columns for b in blocks]
+        parametric = np.setdiff1d(
+            np.arange(offset, len(coef)), np.concatenate([[], *smooth_columns])
+        )
+        ridge = self._penalty_matrix[np.ix_(parametric, parametric)]
+        blocks.append(PenaltyBlock(parametric, ridge, False))
 
         rows = []
         for i, t in enumerate(self.smooth_terms_):
@@ -1962,6 +1975,14 @@ class _LogLikelihood:
     """
 
     def __init__(self, family, y: np.ndarray, weights: np.ndarray):
+        if isinstance(family, TweedieDistribution):
+            special_cases: dict[float, Any] = {
+                0: NormalDistribution,
+                2: GammaDistribution,
+                3: InverseGaussianDistribution,
+            }
+            if family.power in special_cases:
+                family = special_cases[family.power]()
         self.weighted = None if np.all(weights > 0) else weights > 0
         if self.weighted is not None:
             y, weights = y[self.weighted], weights[self.weighted]
@@ -2016,7 +2037,34 @@ class _LogLikelihood:
             return float(
                 family.log_likelihood(y, mu, sample_weight=None, dispersion=phi / w[0])
             )
+        if isinstance(family, TweedieDistribution):
+            return self._weighted_tweedie(mu, phi)
         return float(family.log_likelihood(y, mu, sample_weight=w, dispersion=phi))
+
+    def _weighted_tweedie(self, mu: np.ndarray, phi: float) -> float:
+        # If Y is Tweedie with mean mu and dispersion phi / w, then c Y is Tweedie
+        # with mean c mu and dispersion c^(2 - p) phi / w. With c = (w / w0)^(1 / (2 -
+        # p)), all observations have the dispersion phi / w0, and one vectorized
+        # call suffices. The density of positive observations changes by the factor c.
+        family, y, w = self.family, self.y, self.weights
+        log_w = np.log(w)
+        center = (log_w.min() + log_w.max()) / 2
+        log_c = (log_w - center) / (2 - family.power)
+        if np.max(np.abs(log_c)) < 200:
+            c = np.exp(log_c)
+            ll = family.log_likelihood(
+                c * y, c * mu, sample_weight=None, dispersion=phi / np.exp(center)
+            )
+            return float(ll + np.sum(log_c[y > 0]))
+        # The rescaled observations could overflow for powers close to two.
+        return float(
+            sum(
+                family.log_likelihood(
+                    y[w == v], mu[w == v], sample_weight=None, dispersion=phi / v
+                )
+                for v in np.unique(w)
+            )
+        )
 
 
 __all__ = ["GeneralizedAdditiveRegressor"]

@@ -48,20 +48,22 @@ def plot_partial_effect(
             "partial_effect instead."
         )
 
-    def evaluate(values: dict[str, Any], by_level=None, label=term.label):
+    def evaluate(values: dict[str, Any], by_level=None):
         n = len(next(iter(values.values())))
         if term.by is not None:
             # A numeric by variable multiplies the smooth, so show it at one.
             values[term.by] = [1.0 if by_level is None else by_level] * n
         grid = nw.from_dict(values, backend=data.implementation).to_native()
-        return model.partial_effect(grid, label, context=context)
+        # Several terms can share a label, but not an expression. The grid has a
+        # single level of a factor by variable, so the other levels add zero.
+        return model.partial_effect(grid, term.expression, context=context)
 
     if ax is None:
         ax = plt.gca()
 
     if term.bs == "re":
         levels = _observed_levels(data[covariates[0]])
-        effect = evaluate({covariates[0]: levels}, label=term.expression)
+        effect = evaluate({covariates[0]: levels})
         effect = effect.set_axis([str(level) for level in levels]).sort_values("fit")
         position = np.arange(len(effect))
         ax.errorbar(effect["fit"], position, xerr=_Z * effect["se"], fmt="o")
@@ -94,7 +96,7 @@ def plot_partial_effect(
 
     x = grid_values(covariates[0], n_grid)
     for t in terms:
-        effect = evaluate({covariates[0]: x}, t.by_level, t.label)
+        effect = evaluate({covariates[0]: x}, t.by_level)
         fit, width = effect["fit"].to_numpy(), _Z * effect["se"].to_numpy()
         (line,) = ax.plot(x, fit, label=None if len(terms) == 1 else str(t.by_level))
         ax.fill_between(

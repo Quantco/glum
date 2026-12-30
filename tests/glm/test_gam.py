@@ -1138,3 +1138,120 @@ def test_information_criteria_do_not_need_y():
     np.testing.assert_allclose(glm.bic(df), expected.bic(df[["x"]], df["y"]))
     with pytest.raises(ValueError, match="y is required"):
         GeneralizedLinearRegressor(alpha=0).fit(df[["x"]], df["y"]).aic(df[["x"]])
+
+
+def test_monotonic_constraint_covers_linear_and_smooth_terms():
+    df = _simulated()
+    df["y"] = -3 * df["x"] + df["z"]
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ x + s(x) + s(z)", monotonic_constraints={"x": "increasing"}
+    ).fit(df)
+    grid = pd.DataFrame({"x": np.linspace(0.01, 0.99, 50), "z": 0.5})
+    assert np.all(np.diff(model.predict(grid)) >= -1e-8)
+
+
+@pytest.mark.parametrize(
+    "family",
+    [
+        "normal",
+        "gamma",
+        "inverse.gaussian",
+        TweedieDistribution(0),
+        TweedieDistribution(1.5),
+        TweedieDistribution(2),
+        TweedieDistribution(3),
+    ],
+    ids=lambda f: f if isinstance(f, str) else f"tweedie-{f.power}",
+)
+def test_log_likelihood_uses_precision_weights(family):
+    # The variance of observation i is phi * V(mu_i) / w_i.
+    rng = np.random.default_rng(0)
+    df = _simulated(n=300)
+    if isinstance(family, TweedieDistribution) and family.power == 1.5:
+        df["y_pos"] *= rng.uniform(size=len(df)) > 0.3
+    weights = rng.choice([0.0, 0.5, 1.0, 4.0], len(df))
+    model = GeneralizedAdditiveRegressor(
+        formula="y_pos ~ s(x)", family=family, link="log"
+    ).fit(df, sample_weight=weights)
+    y, mu = df["y_pos"].to_numpy(), model.predict(df)
+    expected = sum(
+        model.family_instance.log_likelihood(
+            y[weights == w], mu[weights == w], dispersion=model.scale_ / w
+        )
+        for w in [0.5, 1.0, 4.0]
+    )
+    k = model.edf_total_ + 1
+    np.testing.assert_allclose(model.aic(df), -2 * expected + 2 * k, rtol=1e-8)
+
+    # Only the relative size of precision weights matters.
+    scaled = clone(model).fit(df, sample_weight=10 * weights)
+    np.testing.assert_allclose(scaled.aic(df), model.aic(df), rtol=1e-5)
+    np.testing.assert_allclose(scaled.reml_score_, model.reml_score_, rtol=1e-5)
+
+
+@pytest.mark.parametrize("power", [1.01, 1.5, 1.9, 1.999])
+def test_weighted_tweedie_log_likelihood(power):
+    from glum._gam import _LogLikelihood
+
+    rng = np.random.default_rng(0)
+    y = rng.gamma(2.0, 1.0, 200) * (rng.uniform(size=200) > 0.3)
+    mu = rng.uniform(1, 3, 200)
+    weights = rng.uniform(0.1, 10, 200)
+    family = TweedieDistribution(power)
+    expected = sum(
+        family.log_likelihood(y[[i]], mu[[i]], dispersion=1.3 / weights[i])
+        for i in range(len(y))
+    )
+    result = _LogLikelihood(family, y, weights)(mu, np.nan, 1.3)
+    np.testing.assert_allclose(result, expected, rtol=1e-8)
+
+
+def test_clusters_without_weight_do_not_affect_the_covariance():
+    df = _simulated()
+    clusters = np.arange(len(df)) % 5
+    model = GeneralizedAdditiveRegressor(formula="y ~ s(x)").fit(df)
+    expected = model.covariance_matrix(df, clusters=clusters)
+    actual = model.covariance_matrix(
+        pd.concat([df, df.iloc[:10]], ignore_index=True),
+        sample_weight=np.repeat([1.0, 0.0], [len(df), 10]),
+        clusters=np.append(clusters, np.repeat([5, 6], 5)),
+    )
+    np.testing.assert_allclose(actual, expected)
+
+
+def test_smooth_table_accounts_for_the_ridge_penalty():
+    # With a single smooth, the statistic is
+    # b' (V_p / scale)^{-1} b / scale with the full Bayesian covariance matrix.
+    df = _simulated()
+    df["v"] = df["x"] + 0.1 * np.random.default_rng(1).normal(size=len(df))
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ v + s(x, select=True)", alpha=1.0
+    ).fit(df)
+    columns = model.smooth_terms_[0].columns
+    b = model.coef_[columns]
+    V = model.covariance_matrix_[np.ix_(columns + 1, columns + 1)]
+    row = model.smooth_table().iloc[0]
+    np.testing.assert_allclose(
+        row["F"] * row["ref_df"], b @ np.linalg.solve(V, b), rtol=1e-6
+    )
+
+
+def test_plot_partial_effect_with_shared_labels():
+    pytest.importorskip("matplotlib").use("Agg")
+    import matplotlib.pyplot as plt
+
+    df = _simulated()
+    model = GeneralizedAdditiveRegressor(
+        formula="y ~ s(x, k=5) + s(x, bs='cr') + te(x, z, k=4) + te(x, z, k=5)",
+        smoothing="fixed",
+        sp=[1.0] * 6,
+    ).fit(df)
+    for expression in ["s(x, k=5)", "s(x, bs='cr')"]:
+        ax = model.plot_partial_effect(df, expression, ax=plt.figure().gca())
+        x, fit = ax.lines[0].get_data()
+        expected = model.partial_effect(pd.DataFrame({"x": x}), expression)["fit"]
+        np.testing.assert_allclose(fit, expected)
+    model.plot_partial_effect(df, "te(x, z, k=4)", ax=plt.figure().gca())
+    with pytest.raises(ValueError, match="Several smooth terms"):
+        model.plot_partial_effect(df, "s(x)")
+    plt.close("all")
