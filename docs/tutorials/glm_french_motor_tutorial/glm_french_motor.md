@@ -39,7 +39,7 @@ from load_transform import load_transform
 First, we load in our [dataset from openML](https://www.openml.org/d/41214) and apply several transformations. In the interest of simplicity, we do not include the data loading and preparation code in this notebook. Below is a list of further resources if you wish to explore further:
 
 1. If you want to run the same code yourself, please see the helper functions [here](https://github.com/Quantco/glum/tree/main/docs/tutorials/glm_french_motor_tutorial).
-2. For a detailed description of the data, see [here](http://dutangc.free.fr/pub/RRepos/web/CASdatasets-index.html).
+2. For a detailed description of the data, see [here](https://dutangc.github.io/CASdatasets/).
 3. For an excellent exploratory data analysis, see the case study paper linked above.
 
 Some important notes about the dataset post-transformation:
