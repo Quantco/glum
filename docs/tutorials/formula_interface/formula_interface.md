@@ -494,7 +494,7 @@ pd.DataFrame(
 </div>
 </div>
 
-Finally, prediction works as expected with categorical variables. `glum` keeps track of the levels present in the training dataset, and makes sure that categorical variables in unseen datasets are also properly aligned, even if they have missing or unknown levels.<sup>3</sup> Therefore, one can simply use predict, and `glum` does The Right Thing™ by default.
+Finally, prediction works as expected with categorical variables. `glum` keeps track of the levels present in the training dataset, and makes sure that categorical variables in unseen datasets are also properly aligned, even if some of the training levels do not occur in them.<sup>3</sup> Levels that were not present in the training dataset raise a `ValueError`. By default, so do missing values (see [Missing Values in Categorical Columns](#missing-values-in-categorical-columns) for other options).
 
 <sup>3</sup>: This is made possible due to `glum` saving a [`ModelSpec` object](https://matthewwardrop.github.io/formulaic/latest/guides/model_specs/), which contains any information necessary for reapplying the transitions that were done during the formula materialization process. It is especially relevant in the case of [stateful transforms](https://matthewwardrop.github.io/formulaic/latest/guides/transforms/), such as creating categorical variables.
 
@@ -651,7 +651,7 @@ Note that, in addition to the interactions, the non-interacted variants of `Driv
  'C(DrivAge)[6]:C(VehPower)[9]']
 ```
 
-The attentive reader might have also noticed that the first level of each categorical variable is omitted from the model. This is a manifestation of the more general concept of [ensuring structural full-rankedness](https://matthewwardrop.github.io/formulaic/latest/guides/contrasts/#guaranteeing-structural-full-rankness)<sup>4</sup>. By default, `glum` and `formulaic` will try to make sure that one does not fall into the [Dummy Variable Trap](https://en.wikipedia.org/wiki/Dummy_variable_(statistics)). Moreover, it even does it in the case of (possibly multi-way) interactions involving categorical variables. It will always drop the necessary number of levels, and no more. If you want to opt out of this behavior (for example because you would like to penalize all levels equally), simply set the `drop_first` parameter during model initialization to `False`. If one only aims to include all levels of a certain variable, and not others, it is possible to do so by using the `spans_intercept` parameter (e.g. `C(VehPower, spans_intercept=False)` would include all levels of `VehPower` even if `drop_first` is set to `True`).
+The attentive reader might have also noticed that all levels of each categorical variable are included in the model. This is the default behavior of `glum`, and it makes it possible to penalize all levels equally. However, without regularization, it can lead to the [Dummy Variable Trap](https://en.wikipedia.org/wiki/Dummy_variable_(statistics)). To avoid it, set the `drop_first` parameter to `True` during model initialization. This is a manifestation of the more general concept of [ensuring structural full-rankedness](https://matthewwardrop.github.io/formulaic/latest/guides/contrasts/#guaranteeing-structural-full-rankness)<sup>4</sup>. It even works in the case of (possibly multi-way) interactions involving categorical variables: `glum` and `formulaic` will drop the necessary number of levels, and no more. If one only aims to include all levels of a certain variable, and not others, it is possible to do so by using the `spans_intercept` parameter (e.g. `C(VehPower, spans_intercept=False)` would include all levels of `VehPower` even if `drop_first` is set to `True`).
 
 <sup>4</sup>: Note, that it does not guarantee that the design matrix is actually full rank. For example, two identical numerical variables will still lead to a rank-deficient design matrix.
 
@@ -1051,7 +1051,7 @@ pd.DataFrame(
 
 ### Missing Values in Categorical Columns
 
-By default, `glum` raises a `ValueError` when it encounters a missing value in a categorical variable (`"raise"` option). However, there are two other options for handling these cases. They can also be treated as if they represented all-zeros indicators (`"zero"` option, which is also the way `pandas.get_dummies` works) or missing values can be treated as their own separate category (`"convert"` option).
+By default, `glum` raises a `ValueError` when it encounters a missing value in a categorical variable (`"fail"` option). However, there are two other options for handling these cases. They can also be treated as if they represented all-zeros indicators (`"zero"` option, which is also the way `pandas.get_dummies` works) or missing values can be treated as their own separate category (`"convert"` option).
 
 Similarly to the non-formula-based interface, `glum`'s behavior can be set globally using the `cat_missing_method` parameter during model initialization. However, formulas provide some additional flexibility: the `C` function has a `missing_method` parameter, with which users can select an option on a column-by-column basis. Here is an example of doing that (although our dataset does not have any missing values, so these options have no actual effect in this case):
 
