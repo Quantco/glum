@@ -105,6 +105,7 @@ ipdb = "*"
 ipykernel = "*"
 ipython = "*"
 line_profiler = "*"
+matplotlib-base = "*" # used by tests of the GAM plots
 memory_profiler = "*"
 
 [feature.lint.dependencies]

@@ -96,7 +96,7 @@ nav:
       - Regularization with King County Housing Sales: tutorials/regularization_housing_data/regularization_housing.md
       - Formula interface: tutorials/formula_interface/formula_interface.md
       - Cox Proportional Hazards Model: tutorials/cox_model/cox_model.md
-      - Fitting Penalized Splines: tutorials/penalized_splines/penalized_splines.md
+      - Generalized Additive Models: tutorials/generalized_additive_models/generalized_additive_models.md
   - Contributing/Development: contributing.md
   - Algorithmic details: background.md
   - API Reference: glm.md

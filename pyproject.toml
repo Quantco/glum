@@ -50,6 +50,11 @@ ignore_missing_imports = true
 module = ["pytest.*", "_pytest.*"]
 follow_imports = "skip"
 
+[[tool.mypy.overrides]]
+# only installed in some environments
+module = ["matplotlib.*"]
+follow_imports = "skip"
+
 [tool.cibuildwheel]
 build-frontend = "build[uv]"
 skip = [

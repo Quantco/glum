@@ -875,6 +875,7 @@ class GeneralizedLinearRegressorCV(GeneralizedLinearRegressorBase):
             P2_no_alpha,
         )
 
+        self._store_penalty(P2_no_alpha, self.alpha_, self.l1_ratio_)
         coef = self._get_start_coef(
             X, y, sample_weight, offset, self.col_means_, self.col_stds_, dtype=X.dtype
         )
