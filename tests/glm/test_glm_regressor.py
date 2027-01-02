@@ -1230,6 +1230,23 @@ def test_predict_list(regression_data, alpha, alpha_index):
     np.testing.assert_allclose(candidate, target + 1)
 
 
+@pytest.mark.parametrize("n_samples", [2, 10])
+def test_predict_list_sample_weight(regression_data, n_samples):
+    X = regression_data[0][:n_samples]
+    sample_weight = np.arange(1, n_samples + 1, dtype=float)
+
+    estimator = GeneralizedLinearRegressor(alpha=[0.5, 0.75], alpha_search=True)
+    estimator.fit(*regression_data)
+
+    target = estimator.predict(X, alpha_index=[0, 1]) * sample_weight[:, np.newaxis]
+
+    candidate = estimator.predict(X, sample_weight=sample_weight, alpha_index=[0, 1])
+    np.testing.assert_allclose(candidate, target)
+
+    candidate = estimator.predict(X, sample_weight=sample_weight, alpha=[0.5, 0.75])
+    np.testing.assert_allclose(candidate, target)
+
+
 def test_predict_list_categorical():
 
     letters = ["a", "b", "c", "d", "e", "f"]
